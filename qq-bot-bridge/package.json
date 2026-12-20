@@ -1,0 +1,16 @@
+{
+  "name": "qq-bot-bridge",
+  "version": "1.0.0",
+  "description": "分工（Master 2026-12-18 定）：微信闲聊主力，QQ 小群发情报（群聊主动消息每天 1000 条，不吃微信回复额度）。",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "https-proxy-agent": "^9.1.0",
+    "ws": "^8.23.3"
+  }
+}

@@ -1,0 +1,10 @@
+node_modules/
+state/
+.env
+*.env
+credentials*.json
+config.json
+*.log
+*.jsonl
+*.bak
+.DS_Store

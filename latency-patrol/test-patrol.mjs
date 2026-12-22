@@ -75,3 +75,8 @@ const slowBatch = evaluateChannel('wechat', [
 const sb = slowBatch.breaches.find(b => b.rule === 'high_single_total');
 assert(sb && sb.detail.includes('共 1 条'), JSON.stringify(slowBatch.breaches));
 console.log('delivery-dedupe OK');
+
+// session_paused 是主动 1h 退避，不算心跳过期（与微信 hook/僵尸接管豁免一致）
+const paused = evaluateChannel('wechat', [], { healthStatus: 'session_paused', healthAgeMs: 3600000, backlog: 0 }, now);
+assert.equal(paused.breaches.length, 0, JSON.stringify(paused.breaches));
+console.log('session_paused exempt OK');

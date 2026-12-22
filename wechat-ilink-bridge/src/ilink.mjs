@@ -126,7 +126,13 @@ const LONG_POLL_GRACE_MS = 5_000;
 export function normalizeLongPollTimeoutMs(value) {
   const parsed = Number(value);
   if (!Number.isFinite(parsed) || parsed <= 0) return null;
-  return Math.min(120_000, Math.max(5_000, Math.round(parsed)));
+  // Cap at 60s (was 120s): health is only written after a poll round, and
+  // the serve watchdog / patrol stale threshold sit at 120s/180s. A 120s
+  // server window + grace left no margin — one hung fetch (2026-12-22
+  // 19:12 fetch failed, next poll hung past abort) crossed the 180s
+  // health-stale line before any recovery could fire. Local abort is
+  // already treated as an empty round with the cursor unchanged.
+  return Math.min(60_000, Math.max(5_000, Math.round(parsed)));
 }
 
 export class ILinkClient {

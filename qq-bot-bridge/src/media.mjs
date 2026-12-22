@@ -20,6 +20,7 @@ import { HttpsProxyAgent } from "https-proxy-agent";
 import { STATE } from "./qq.mjs";
 import { getMessage, updateMessage } from "./inbox.mjs";
 import { execFileSync } from "node:child_process";
+import { qqAsrText, transcribeAttachment } from "./voice.mjs";
 
 export const MEDIA_DIR = join(STATE, "media");
 const EXT_BY_TYPE = { "image/gif": "gif", "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp",
@@ -54,7 +55,23 @@ function limitsFor(kind) {
 }
 
 export function downloadUrl(url, opts = {}) { return download(url, opts); }
+// 大师 #006：入站媒体 SSRF 私网校验（字面 IP/localhost/元数据地址拦截，重定向逐跳复检）
+export function assertPublicUrl(url) {
+  let u; try { u = new URL(url); } catch { throw new Error("附件 URL 非法"); }
+  if (!["http:", "https:"].includes(u.protocol)) throw new Error(`附件 URL 协议不允许: ${u.protocol}`);
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const v4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  const priv = host === "localhost" || host.endsWith(".local") || host === "::1"
+    || host.startsWith("fe80:") || host.startsWith("fc") && host.includes(":") || host.startsWith("fd") && host.includes(":")
+    || (v4 && (v4[1] === "127" || v4[1] === "10" || v4[1] === "0"
+      || (v4[1] === "172" && +v4[2] >= 16 && +v4[2] <= 31)
+      || (v4[1] === "192" && v4[2] === "168")
+      || (v4[1] === "169" && v4[2] === "254")));
+  if (priv) throw new Error(`附件 URL 指向私网/环回/元数据地址，已拦截: ${host}`);
+  return u;
+}
 function download(url, { redirects = 3, maxBytes = 15 * 1024 * 1024, deadlineMs = 45_000 } = {}) {
+  try { assertPublicUrl(url); } catch (e) { return Promise.reject(e); }
   return new Promise((resolve, reject) => {
     const proxy = process.env.https_proxy || process.env.HTTPS_PROXY;
     const lib = url.startsWith("https:") ? https : http;
@@ -110,7 +127,13 @@ export async function fetchMessageMedia(msgId, maxFetch = Infinity, opts = {}) {
   const rec = getMessage(msgId);
   if (!rec?.attachments?.length) return rec?.attachments || [];
   mkdirSync(MEDIA_DIR, { recursive: true, mode: 0o700 });
-  const atts = rec.attachments.map((a) => ({ ...a, kind: attachmentKind(a) }));
+  // 语音转录 v2.13.0：腾讯 asr_refer_text 立即可见（不等下载）；无 ASR 的音频落盘后 STT 回退
+  const atts = rec.attachments.map((a) => {
+    const kind = attachmentKind(a);
+    const asr = kind === "audio" ? qqAsrText(a) : null;
+    return { ...a, kind, ...(asr && !a.transcript ? { transcript: asr, transcriptSource: "qq-asr" } : {}) };
+  });
+  updateMessage(msgId, { attachments: atts });
   const rank = { image: 0, video: 1, audio: 2, file: 3 };
   const order = atts.map((a, i) => [a, i])
     .filter(([a]) => a.url
@@ -127,11 +150,23 @@ export async function fetchMessageMedia(msgId, maxFetch = Infinity, opts = {}) {
         const name = `${createHash("sha256").update(buf).digest("hex").slice(0, 16)}.${ext}`;
         const path = join(MEDIA_DIR, name);
         if (!existsSync(path)) writeFileSync(path, buf, { mode: 0o600 });
-        const att = { ...a, localPath: path, bytes: buf.length };
+        let att = { ...a, localPath: path, bytes: buf.length };
         delete att.downloadError;
         if (a.kind === "video" || a.content_type === "image/gif") {
           const frame = extractFrame(path, ext);
           if (frame) att.framePath = frame;
+        }
+        if (a.kind === "audio" && !att.transcript) {
+          // voice_wav_url 是腾讯预转 wav，优先下它喂 STT（免 SILK 解码）；失败用原文件
+          if (a.voice_wav_url) {
+            try {
+              const wav = await downloadWithRetry(a.voice_wav_url, "audio", opts);
+              const wavPath = join(MEDIA_DIR, `${createHash("sha256").update(wav).digest("hex").slice(0, 16)}.wav`);
+              if (!existsSync(wavPath)) writeFileSync(wavPath, wav, { mode: 0o600 });
+              att = { ...att, wavLocalPath: wavPath };
+            } catch {}
+          }
+          att = await transcribeAttachment(att, opts);
         }
         atts[i] = att;
       } catch (e) {
@@ -141,6 +176,11 @@ export async function fetchMessageMedia(msgId, maxFetch = Infinity, opts = {}) {
     }
   }
   await Promise.all(Array.from({ length: Math.min(3, order.length) }, worker));
+  // 已落盘但未转录的音频（旧记录/上次 STT 失败）补转一轮
+  for (let i = 0; i < atts.length; i++) {
+    if (atts[i].kind === "audio" && !atts[i].transcript && atts[i].localPath)
+      atts[i] = await transcribeAttachment(atts[i], opts);
+  }
   updateMessage(msgId, { attachments: atts });
   return atts;
 }

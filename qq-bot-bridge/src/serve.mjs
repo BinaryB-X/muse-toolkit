@@ -32,7 +32,7 @@ const FOLLOWUP_MS = 120_000;
 
 const LOCK = join(STATE, "serve.lock");
 const HEALTH = join(STATE, "health.json");
-const VERSION = "2.12.3";
+const VERSION = "2.13.1";
 // fastpath 直回默认关闭（Master 2026-12-18 定：外部消息必须唤起 Muse worker 用完整记忆+工具，闲聊只是附带）；
 // 仅 QQ_FASTPATH=1 或 state/config.json {"fastpath":true} 时开启。代码保留。
 const FASTPATH_ENABLED = process.env.QQ_FASTPATH === "1" || (()=>{try{return JSON.parse(readFileSync(join(STATE,"config.json"),"utf8")).fastpath===true}catch{return false}})();
@@ -178,6 +178,8 @@ async function connectOnce() {
 
   return new Promise((resolve) => {
     let seq = null, heartbeat = null, ackTimer = null, ready = false, authFail = false, done = false;
+    // 大师 #006 观测锚点：区分心跳踩线/代理空闲超时/硬生命周期
+    const connStart = Date.now(); let lastHbAckAt = 0, lastPongAt = 0, lastInboundAt = Date.now();
     const finish = () => {
       if (done) return; done = true;
       if (heartbeat) clearInterval(heartbeat);
@@ -191,13 +193,25 @@ async function connectOnce() {
       ackTimer = setTimeout(() => { log("心跳 ACK 超时，主动断开重连"); finish(); }, interval * 2 + 5000);
     };
 
-    ws.on("message", (data) => {
+    ws.on("pong", () => { lastPongAt = Date.now(); });
+    ws.on("message", (data) => { lastInboundAt = Date.now();
       let msg; try { msg = JSON.parse(data.toString()); } catch { return; }
       if (msg.s != null) { seq = msg.s; const _s = loadSession(); if (_s?.sessionId) saveSession(_s.sessionId, seq); }
       if (msg.op === 10) { // Hello
         const interval = msg.d?.heartbeat_interval || 41250;
         const beat = () => { try { ws.send(JSON.stringify({ op: 1, d: seq })); } catch {} armAckWatchdog(interval); };
-        heartbeat = setInterval(beat, interval);
+        // 学 Hermes qqbot：心跳按服务器间隔的 80% 发送留余量，此前 100% 发送
+        // 加调度抖动可能踩服务器截止被 code=1006 踢线（约每 1.5-2h 断连疑因之一）
+        heartbeat = setInterval(beat, Math.floor(interval * 0.8));
+        // 传输层 ping 保活（学 Hermes TRANSPORT_HEARTBEAT 20s）：代理/NAT 空闲
+        // 超时先于应用心跳发现死连接；pong 超时由 ACK 看门狗兜底重连
+        lastPongAt = Date.now();
+        const pingTimer = setInterval(() => {
+          // 大师 #006：pong 超时检测，连续2周期(40s)无 pong 主动 terminate 快速重连
+          if (Date.now() - lastPongAt > 40_000) { log("pong 超时40s，主动断开重连"); clearInterval(pingTimer); finish(); return; }
+          try { ws.ping(); } catch {}
+        }, 20_000);
+        ws.once("close", () => clearInterval(pingTimer));
         const sess = loadSession();
         if (sess?.sessionId && sess.seq != null) {
           log("尝试会话恢复 Resume (op 6)");
@@ -213,6 +227,7 @@ async function connectOnce() {
         }));
         beat();
       } else if (msg.op === 11) { // Heartbeat ACK
+        lastHbAckAt = Date.now();
         state.lastHeartbeatAckAt = new Date().toISOString();
         if (ackTimer) { /* 下一次 beat 会重新武装 */ }
       } else if (msg.op === 0 && msg.t) {
@@ -259,7 +274,7 @@ async function connectOnce() {
             .catch(e => log(`合并转发落盘失败: ${e.message}`));
           const q = parseQuote(msg.d);
           const quoteSnippet = q.quote?.content ? `（引用：${String(q.quote.content).slice(0, 80)}）` : "";
-          const atts = (msg.d.attachments || []).map(a => a.content_type?.startsWith("image") ? "[图片]" : `[附件:${a.content_type || "文件"}]`);
+          const atts = (msg.d.attachments || []).map(a => a.content_type?.startsWith("image") ? "[图片]" : a.asr_refer_text ? `[语音：${String(a.asr_refer_text).slice(0, 120)}]` : `[附件:${a.content_type || "文件"}]`);
           appendGroupContext({
             id: msg.d.id, at: msg.d.timestamp || new Date().toISOString(),
             author: msg.d.author?.username || "家人", role: roleOf(authorId, msg.d.author?.username),
@@ -313,7 +328,7 @@ async function connectOnce() {
                   ...(bare ? { kind: "bare_mention", holdUntil: new Date(Date.now() + 7_000).toISOString() }
                     : merged ? { kind: "merged_forward" } : describeInbound(msg.d, text, quote)) }; })(),
               text: merged ? mergedSummary(merged) : text, faces: faces.length ? faces : undefined,
-              attachments: [...(msg.d.attachments || []).map(a => ({ content_type: a.content_type, url: a.url, filename: a.filename || null })), ...mergedAtts],
+              attachments: [...(msg.d.attachments || []).map(a => ({ content_type: a.content_type, url: a.url, filename: a.filename || null, asr_refer_text: a.asr_refer_text || null, voice_wav_url: a.voice_wav_url || null })), ...mergedAtts],
               timestamp: msg.d.timestamp || null,
               receivedAt: new Date().toISOString(), forwardedAt: null, repliedAt: null,
             });
@@ -346,7 +361,7 @@ async function connectOnce() {
             command: cmd && !cmd.unknown ? { name: cmd.name, args: cmd.args } : null,
             ...(() => { const q = parseQuote(msg.d); const quote = resolveQuoteLocal(q.quote, loadInbox().messages); return { msgIdx: q.msgIdx, messageType: msg.d.message_type ?? null, quoteRef: q.quote?.refIdx || null, quote, ...describeInbound(msg.d, ctext, quote) }; })(),
             text: ctext, faces: cfaces.length ? cfaces : undefined,
-            attachments: (msg.d.attachments || []).map(a => ({ content_type: a.content_type, url: a.url, filename: a.filename || null })),
+            attachments: (msg.d.attachments || []).map(a => ({ content_type: a.content_type, url: a.url, filename: a.filename || null, asr_refer_text: a.asr_refer_text || null, voice_wav_url: a.voice_wav_url || null })),
             timestamp: msg.d.timestamp || null, receivedAt: new Date().toISOString(), repliedAt: null,
           });
           log(added ? "C2C 消息已落 inbox" : "C2C 重复 id 已忽略");
@@ -415,7 +430,12 @@ async function connectOnce() {
       }
     });
     ws.on("error", (e) => { state.lastError = `ws error: ${e.message}`; log(state.lastError); finish(); });
-    ws.on("close", (code) => { log(`连接关闭 code=${code}`); finish(); });
+    ws.on("close", (code) => {
+      const now = Date.now();
+      log(`连接关闭 code=${code} conn_uptime_s=${Math.round((now - connStart) / 1000)} ms_since_last_hb_ack=${lastHbAckAt ? now - lastHbAckAt : -1} ms_since_last_pong=${lastPongAt ? now - lastPongAt : -1} ms_since_last_inbound=${now - lastInboundAt}`);
+      state.lastClose = { code, at: new Date().toISOString(), connUptimeS: Math.round((now - connStart) / 1000) };
+      finish();
+    });
   });
 }
 

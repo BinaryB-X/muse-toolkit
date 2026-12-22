@@ -19,7 +19,39 @@ import { classifyComplexity } from "./complexity.mjs";
 import { parseQuote, resolveQuoteLocal } from "./quote.mjs";
 import { recordLatency, readLatency, latencySummary } from "./latency.mjs";
 import { acquireServeLock } from "./serve-lock.mjs";
-import { autoMergeTargets } from "./merge.mjs";
+import { autoMergeTargets, newerUnclaimed, olderPending } from "./merge.mjs";
+
+// 发送前硬护栏(2026-12-21 巡检,见 merge.mjs newerUnclaimed):
+// 有更新未认领消息时拒绝发送,把新消息内容抛回 worker 合并处理,
+// 避免它留给下一个 worker 吃串行冷启动(样本 claim 62.3s/gen 1.5s)。
+function assertNoNewerUnclaimed(inbox, record) {
+  const blockers = newerUnclaimed(inbox.messages, record);
+  if (!blockers.length) return;
+  const detail = blockers
+    .map((m) => `id=${m.id} receivedAt=${m.receivedAt} complexity=${m.complexity || "?"} mediaPending=${Boolean(m.mediaPending)} attachments=${m.attachments?.length || 0} text=${JSON.stringify((m.text || "").slice(0, 200))}`)
+    .join("\n");
+  throw new Error(
+    `NEWER_UNCLAIMED: 有 ${blockers.length} 条更新消息尚未认领,已拒绝发送以免串行排队。` +
+    `请先 mark-forwarded 这些 id,把它们纳入同一条综合回复,改发到最新一条 id 并用 --also 带上本条(${record.id})等旧批次 id:\n${detail}\n` +
+    `仅当新消息图片未就绪(mediaPending)或明确是需长时间工具的长任务时,才可加 --allow-newer 放行本条先发,并在回复末尾说明已收到新消息正在处理。`,
+  );
+}
+
+// 发送前硬护栏(旧条目版,2026-12-21 巡检,见 merge.mjs olderPending):
+// 更旧未回复条目未被 --also 带上时拒绝发送,逼 worker 显式确认覆盖范围,
+// 避免合并回复忘带 --also 留下永久 unreplied 孤儿误报 pending_stale。
+function assertNoOlderPending(inbox, record, alsoIds = []) {
+  const blockers = olderPending(inbox.messages, record, alsoIds);
+  if (!blockers.length) return;
+  const detail = blockers
+    .map((m) => `id=${m.id} receivedAt=${m.receivedAt} complexity=${m.complexity || "?"} forwardedAt=${m.forwardedAt || "null"} attachments=${m.attachments?.length || 0} text=${JSON.stringify((m.text || "").slice(0, 200))}`)
+    .join("\n");
+  throw new Error(
+    `OLDER_PENDING: 有 ${blockers.length} 条更旧消息尚未回复,已拒绝发送以免合并漏关单。` +
+    `若本条回复已覆盖它们,重发时加 --also ${blockers.map((m) => m.id).join(",")} 一并关单;` +
+    `若它们另有 worker 或长任务单独处理、或本条回复未覆盖,加 --allow-older 放行:\n${detail}`,
+  );
+}
 
 const projectDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const stateDir = path.join(projectDir, "state");
@@ -514,15 +546,21 @@ async function serve() {
     }
   });
   healthStore.write({ status: "listening", pid: process.pid, updatedAt: new Date().toISOString() });
-  console.log(`SERVING pid=${process.pid}`);
+  console.log(`${new Date().toISOString()} SERVING pid=${process.pid}`);
 
   // Self-watchdog: a hung fetch (proxy socket ignoring abort) once froze
   // the poll loop for ~59min while the process stayed alive. If no loop
-  // progress for 180s, exit so the hook restarts a fresh daemon.
+  // progress for 120s, exit so the hook restarts a fresh daemon. 120s
+  // (was 180s) sits above the worst legitimate round — 60s capped long
+  // poll + 5s grace + 30s inbox-lock deadline ≈ 95s — and below the
+  // 180s health-stale thresholds (hook zombie kill, latency patrol), so
+  // recovery fires first instead of all three racing at 180s
+  // (2026-12-22 19:16 patrol woke on a daemon the hook was already
+  // zombie-killing in the same second).
   let lastProgressAt = Date.now();
   const watchdog = setInterval(() => {
-    if (!stopping && Date.now() - lastProgressAt > 180_000) {
-      console.error(`WATCHDOG_EXIT no progress ${Date.now() - lastProgressAt}ms`);
+    if (!stopping && Date.now() - lastProgressAt > 120_000) {
+      console.error(`${new Date().toISOString()} WATCHDOG_EXIT no progress ${Date.now() - lastProgressAt}ms`);
       process.exit(1);
     }
   }, 15_000);
@@ -558,7 +596,7 @@ async function serve() {
           retryAt: new Date(Date.now() + delayMs).toISOString(),
           updatedAt: new Date().toISOString(),
         });
-        console.error(`POLL_ERROR failures=${failures} delayMs=${delayMs} error=${error.message}`);
+        console.error(`${new Date().toISOString()} POLL_ERROR failures=${failures} delayMs=${delayMs} error=${error.message}`);
         if (!sessionPaused && failures >= 10) {
           console.error("POLL_ERROR_ESCALATE exiting for fresh restart");
           process.exit(1);
@@ -583,7 +621,7 @@ async function serve() {
   }
 }
 
-async function sendReply(text, messageId = "", { alsoIds = [], progress = false, proactive = false } = {}) {
+async function sendReply(text, messageId = "", { alsoIds = [], progress = false, proactive = false, allowNewer = false, allowOlder = false } = {}) {
   const account = loadAccount();
   const client = new ILinkClient({ baseUrl: account.baseUrl, token: account.botToken });
   // Resolve the record under the lock, but send outside it so a slow
@@ -596,6 +634,13 @@ async function sendReply(text, messageId = "", { alsoIds = [], progress = false,
       // 不要求未回复；2026-12-19 17:21 巡检报告因全已回复发不出，而
       // send-to 已回复条目会覆盖 replyText 并落一条 gen 巨大的补充账。
       : [...inbox.messages].reverse().find((item) => item.contextToken && (proactive || !item.repliedAt));
+    // 最终回复(非进度/非主动报告)发送前硬护栏:更新未认领消息先合并。
+    if (found && messageId && !progress && !proactive && !allowNewer) {
+      assertNoNewerUnclaimed(inbox, found);
+    }
+    if (found && messageId && !progress && !proactive && !allowOlder) {
+      assertNoOlderPending(inbox, found, alsoIds);
+    }
     return found ? { ...found } : null;
   });
   if (!record?.contextToken) {
@@ -651,12 +696,15 @@ async function sendReply(text, messageId = "", { alsoIds = [], progress = false,
   console.log(progress ? `SENT_PROGRESS id=${record.id}` : `SENT id=${record.id}`);
 }
 
-async function sendImageReply(messageId, filePath, { alsoIds = [] } = {}) {
+async function sendImageReply(messageId, filePath, { alsoIds = [], allowNewer = false, allowOlder = false } = {}) {
   const account = loadAccount();
   const client = new ILinkClient({ baseUrl: account.baseUrl, token: account.botToken });
   const record = await withInboxLock(async () => {
     const inbox = loadInbox();
-    return inbox.messages.find((item) => item.id === messageId) || null;
+    const found = inbox.messages.find((item) => item.id === messageId) || null;
+    if (found && !allowNewer) assertNoNewerUnclaimed(inbox, found);
+    if (found && !allowOlder) assertNoOlderPending(inbox, found, alsoIds);
+    return found;
   });
   if (!record?.contextToken) {
     throw new Error("No inbound message with context_token for image reply");
@@ -824,16 +872,20 @@ try {
     await markForwarded(ids, hookWokenAt);
   } else if (command === "send-to") {
     const progress = args.includes("--progress");
-    const { alsoIds, rest } = parseAlso(args.filter((a) => a !== "--progress"));
+    const allowNewer = args.includes("--allow-newer");
+    const allowOlder = args.includes("--allow-older");
+    const { alsoIds, rest } = parseAlso(args.filter((a) => a !== "--progress" && a !== "--allow-newer" && a !== "--allow-older"));
     const [messageId, ...textParts] = rest;
     const text = textParts.join(" ").trim();
     if (!messageId || !text) throw new Error("send-to requires message id and text");
-    await sendReply(text, messageId, { alsoIds, progress });
+    await sendReply(text, messageId, { alsoIds, progress, allowNewer, allowOlder });
   } else if (command === "send-image-to") {
-    const { alsoIds, rest } = parseAlso(args);
+    const allowNewer = args.includes("--allow-newer");
+    const allowOlder = args.includes("--allow-older");
+    const { alsoIds, rest } = parseAlso(args.filter((a) => a !== "--allow-newer" && a !== "--allow-older"));
     const [messageId, filePath] = rest;
     if (!messageId || !filePath) throw new Error("send-image-to requires message id and image path");
-    await sendImageReply(messageId, filePath, { alsoIds });
+    await sendImageReply(messageId, filePath, { alsoIds, allowNewer, allowOlder });
   } else if (command === "close-merged") {
     const [primaryId, ...alsoIds] = args;
     if (!primaryId || !alsoIds.length) throw new Error("close-merged requires primary id and also ids");
@@ -845,7 +897,7 @@ try {
   } else if (command === "status") {
     status();
   } else {
-    console.log("Usage: node src/cli.mjs <login|status|listen|ack-test|serve|mark-forwarded|send-to [--progress] [--also id,id]|send-image-to [--also id,id]|close-merged|send>");
+    console.log("Usage: node src/cli.mjs <login|status|listen|ack-test|serve|mark-forwarded|send-to [--progress] [--allow-newer] [--allow-older] [--also id,id]|send-image-to [--allow-newer] [--allow-older] [--also id,id]|close-merged|send>");
     process.exitCode = 2;
   }
 } catch (error) {

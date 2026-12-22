@@ -193,3 +193,16 @@ clone 本体+group_context/proactive_chat/smart_wakeup(灵犀) 到 ~/workspace/r
 - 顺带修图片超时：图片 20s 硬超时连失败两次，现图片 45s/15MB、视频文件 60s/64MB，超时/网络错误自动重试 1 次（守护异步下载不阻塞回复）。
 - 验证：test-v2123 新增 + v28-v2121 回归全过；回补下载 Master 的文件视频成功（4.86MB，5.8s，抽帧确认右侧面）；守护重启 v2.12.3。
 - 补充实测：图片 CDN（multimedia.nt.qq.com.cn）经代理当前 0 字节挂起（curl 对照同样超时、直连被沙盒拦截），与文件 CDN（gzc-download.ftn.qq.com，5.8s 成功）是两条通道；代码侧已加 UA 头、守护长时限+重试、worker fetch-media 有界 30s 防等 90s。图片通道恢复后守护自动落盘。
+
+## v2.13.0（2026-12-21，Master 拍板学 Hermes qqbot，只学设计）
+- 分片上传 `src/chunked-upload.mjs`：本地文件 >5MB 走 upload_prepare→COS PUT→upload_part_finish→files{upload_id}，硬上限 200MB；40093001 可重试、40093002 日额度/850031 超限明确报错；≤5MB 保留直传。
+- 语音转录 `src/voice.mjs`：入站音频优先腾讯 asr_refer_text（transcript 写附件、群上下文可见），无则 voice_wav_url/原文件 Groq Whisper 回退（`src/stt_groq.py`，QQ_STT=0 关），失败留 transcriptError。
+- 心跳 80% 间隔 + ws.ping 20s 保活。测试 test-v213（mock 分片全流程+语音三路）。
+
+## v2.13.1（2026-12-21，Gemini 大师 #006 Review 落地）
+- 心跳：pong 超时 40s 主动断开重连；close 日志带 conn_uptime_s/ms_since_last_hb_ack/pong/inbound 观测锚点，区分硬生命周期与超时。
+- 分片：哈希/分片本已流式按 offset 读（核查确认）；并发封顶 3、retry_timeout 硬上限 30s+退避、单片 PUT 60s 超时且仅网络/429/5xx 重试（403/400 直接失败）、默认上限 50MB（QQ_UPLOAD_MAX_MB 可调至 200MB）、失败记 upload_id+阶段不重跑 prepare。
+- 语音隐私：STT 外发回退默认关闭（QQ_STT=1 显式开启），默认只用腾讯 asr_refer_text；ffmpeg 15s 超时、临时 wav 用完即清。
+- 持久去重：seen-msg-ids.json 24h/1000 条环形表防 Resume 重放；入站媒体 SSRF 私网/环回/元数据拦截（重定向逐跳复检）。
+- 未做：内联键盘审批（过度设计，文字指令替代）、重连慢探/睡眠唤醒（云端常驻无此场景）。
+- 验证：test-v2131 新增，9 个测试文件全过；守护重启 v2.13.1 RESUMED、心跳 ACK 正常。

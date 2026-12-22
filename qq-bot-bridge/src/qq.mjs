@@ -126,6 +126,7 @@ export async function sendC2CTyping(u, secs=10) { return sendMsg(c2cPath(u), { m
 // v2.9.1：file_type=1 上传接口只认 png/jpg（webp/gif/bmp 报 850019），本地图片先转 png；
 // 出站成败落 state/outbound.jsonl，此前失败无日志导致「收不到」无从排查。
 import { prepareImageForQQ, logOutbound } from "./outbound.mjs";
+import { chunkedUpload, CHUNKED_THRESHOLD } from "./chunked-upload.mjs";
 export async function uploadMedia(scene, target, fileType, source) {
   const body = { file_type: fileType, srv_send_msg: false };
   let meta = {};
@@ -133,10 +134,21 @@ export async function uploadMedia(scene, target, fileType, source) {
     if (fileType === 1 && /\.(webp|gif|bmp)(\?|$)/i.test(source))
       throw new Error("URL 图片为 webp/gif/bmp，QQ 上传接口只认 png/jpg，请先下载本地再发（自动转 png）");
     body.url = source; meta = { via: "url" };
-  } else { // 官方：二进制直传须带 file_name 且 ≤5MB，超限走 URL/分片
+  } else { // 本地文件：≤5MB 二进制直传（带 file_name）；>5MB 走 COS 分片（v2.13.0，硬上限 200MB）
     let path = source;
     if (fileType === 1) { const p = prepareImageForQQ(source); path = p.path; meta = { format: p.format, converted: p.converted }; }
-    if (_stat(path).size > 5*1024*1024) throw new Error("文件超过5MB直传上限，请改用URL上传或分片上传");
+    const size = _stat(path).size;
+    if (size > CHUNKED_THRESHOLD) {
+      try {
+        const file_info = await chunkedUpload({ scene, target, fileType, path, fileName: _bn(path), api });
+        logOutbound({ scene, fileType, stage: "upload", ok: true, via: "chunked", bytes: size, ...meta });
+        return file_info;
+      } catch (e) {
+        logOutbound({ scene, fileType, stage: "upload", ok: false, via: "chunked", bytes: size, error: e.message, ...meta });
+        throw e; // 40093002/850031 已在 chunkedUpload 内明确报错，不降级重试刷额度
+      }
+    }
+    meta = { via: "inline", bytes: size, ...meta };
     body.file_name = _bn(path); body.file_data = _rf(path).toString("base64");
   }
   const base = scene === "group" ? `/v2/groups/${encodeURIComponent(target)}/files` : `/v2/users/${encodeURIComponent(target)}/files`;
@@ -147,6 +159,9 @@ export async function uploadMedia(scene, target, fileType, source) {
     return r.file_info;
   } catch (e) {
     logOutbound({ scene, fileType, stage: "upload", ok: false, error: e.message, ...meta });
+    // 学 Hermes qqbot：日累计上传额度 biz_code=40093002 为不可重试错误，
+    // 明确提示明天再发，避免反复重发刷额度/误判通道故障
+    if (/40093002/.test(e.message)) throw new Error("QQ 今日上传额度已用完（40093002），明天再发，不要反复重试");
     throw e;
   }
 }

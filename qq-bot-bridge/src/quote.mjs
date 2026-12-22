@@ -20,7 +20,7 @@ function findQuoteElement(elements) {
   }
   return null;
 }
-const mapAtt = (list) => (list || []).map(a => ({ content_type: a.content_type, url: a.url, filename: a.filename || null }));
+const mapAtt = (list) => (list || []).map(a => ({ content_type: a.content_type, url: a.url, filename: a.filename || null, asr_refer_text: a.asr_refer_text || null, voice_wav_url: a.voice_wav_url || null }));
 // 返回 { msgIdx, quote|null }；quote={refIdx, content, attachments, source}
 export function parseQuote(d) {
   const ext = parseSceneExt(d);

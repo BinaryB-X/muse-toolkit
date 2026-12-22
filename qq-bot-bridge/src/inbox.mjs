@@ -4,6 +4,24 @@ import { join } from "node:path";
 import { STATE } from "./qq.mjs";
 
 export const INBOX = join(STATE, "inbox.json");
+// 大师 #006：24h/1000条持久去重环形表，防 Resume 重放/重启后重复唤醒（inbox 只留500条）
+export const SEEN_FILE = join(STATE, "seen-msg-ids.json");
+const SEEN_MAX = 1000, SEEN_TTL_MS = 24 * 3600 * 1000;
+export function loadSeen(now = Date.now()) {
+  try {
+    const d = JSON.parse(readFileSync(SEEN_FILE, "utf8"));
+    if (Array.isArray(d)) return d.filter((e) => e?.id && now - e.at < SEEN_TTL_MS).slice(-SEEN_MAX);
+  } catch {}
+  return [];
+}
+function saveSeen(list) {
+  mkdirSync(STATE, { recursive: true });
+  const tmp = SEEN_FILE + ".tmp";
+  writeFileSync(tmp, JSON.stringify(list.slice(-SEEN_MAX)), { mode: 0o600 });
+  renameSync(tmp, SEEN_FILE);
+  try { chmodSync(SEEN_FILE, 0o600); } catch {}
+}
+export function isSeen(id) { return loadSeen().some((e) => e.id === id); }
 
 export function loadInbox() {
   try { const d = JSON.parse(readFileSync(INBOX, "utf8")); if (Array.isArray(d.messages)) return d; } catch {}
@@ -21,6 +39,9 @@ function saveInbox(data) {
 export function appendMessage(rec) {
   const data = loadInbox();
   if (data.messages.some((m) => m.id === rec.id)) return false;
+  const seen = loadSeen();
+  if (seen.some((e) => e.id === rec.id)) return false;
+  seen.push({ id: rec.id, at: Date.now() }); saveSeen(seen);
   data.messages.push(rec);
   if (data.messages.length > 500) data.messages = data.messages.slice(-500);
   saveInbox(data);

@@ -9,12 +9,12 @@ try {
   // 合成全量事件序列：姐姐质疑原创 -> Master 回应 -> @Neko 解释一下
   const seq = [
     { id: "t1", author: "姐姐", role: "sister", text: "你这个图不是原创吧" },
-    { id: "t2", author: "群主", role: "master", text: "他会自己创的" },
+    { id: "t2", author: "无名小道丶墨", role: "master", text: "他会自己创的" },
     { id: "t3", author: "姐姐", role: "sister", text: "那不会存在抄袭咩" },
     { id: "t4", author: "姐姐", role: "sister", text: "上次谢娜那个ai照片很火的" },
-    { id: "t5", author: "群主", role: "master", text: "开源的原图" },
+    { id: "t5", author: "无名小道丶墨", role: "master", text: "开源的原图" },
     { id: "t6", author: "Neko", role: "self", self: true, text: "哈哈好" },
-    { id: "t7", author: "群主", role: "master", text: "@Neko 你解释一下", mention: true },
+    { id: "t7", author: "无名小道丶墨", role: "master", text: "@Neko 你解释一下", mention: true },
   ];
   for (const e of seq) assert.equal(appendGroupContext(e), true);
   assert.equal(appendGroupContext(seq[0]), false, "同 id 去重");

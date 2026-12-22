@@ -96,7 +96,10 @@ export function evaluateChannel(name, rows, diag, nowMs, th = THRESHOLDS) {
   if (slowClaim.length) add('claim_single', `单条认领 >${th.claimSingleMs / 1000}s 共 ${slowClaim.length} 条，最慢 ${sec(Math.max(...slowClaim.map(r => r.claim_ms)))}s`);
   if (low.length >= th.minSamples && pct(low.map(r => r.gen_ms), 0.5) > th.lowGenP50Ms)
     add('low_gen_p50', `low 生成 P50 ${stats.lowGenP50s}s > ${th.lowGenP50Ms / 1000}s，疑 low 零工具预算被违反（查记忆/读文件/串行工具）`);
-  if (diag.healthAgeMs != null && diag.healthAgeMs > th.healthStaleMs)
+  // session_paused is an intentional 1h backoff (ret=-14): the wechat hook
+  // and zombie takeover already exempt it; patrol must too, else it wakes
+  // a worker every cooldown for a known-paused daemon.
+  if (diag.healthStatus !== 'session_paused' && diag.healthAgeMs != null && diag.healthAgeMs > th.healthStaleMs)
     add('daemon_health_stale', `守护心跳 ${sec(diag.healthAgeMs)}s 未更新（status=${diag.healthStatus}）`);
   if (diag.backlog != null && diag.backlog > th.backlogMax)
     add('inbox_backlog', `inbox 未回复积压 ${diag.backlog} > ${th.backlogMax}`);

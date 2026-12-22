@@ -284,7 +284,7 @@ try {
     for (let i = 0; i < args.length; i++) { if (args[i] === "--woken-at") wokenAt = args[++i]; else ids.push(args[i]); }
     const marked = markForwarded(ids, wokenAt);
     const msgs = loadInbox().messages;
-    const trimAtt = (a) => ({ content_type: a.content_type, kind: a.kind || null, localPath: a.localPath || null, framePath: a.framePath || null, filename: a.filename || null, bytes: a.bytes || null, downloadError: a.downloadError || null });
+    const trimAtt = (a) => ({ content_type: a.content_type, kind: a.kind || null, localPath: a.localPath || null, framePath: a.framePath || null, filename: a.filename || null, bytes: a.bytes || null, downloadError: a.downloadError || null, transcript: a.transcript || null, transcriptSource: a.transcriptSource || null, transcriptError: a.transcriptError || null });
     const batch = msgs.filter((m) => ids.includes(m.id)).map((m) => ({
       id: m.id, scene: m.scene || "group", kind: m.kind || null, complexity: m.complexity || null,
       followup: !!m.followup, text: m.text || "", faces: m.faces || undefined,
@@ -301,6 +301,13 @@ try {
     const newerUnclaimed = msgs.filter((m) => !m.forwardedAt && !m.repliedAt && !ids.includes(m.id))
       .map((m) => ({ id: m.id, scene: m.scene || "group", text: String(m.text || "").slice(0, 80), receivedAt: m.receivedAt }));
     console.log(JSON.stringify({ marked, batch, recentReplied, newerUnclaimed }));
+  }
+  else if (cmd === "peek-unclaimed") { // 2026-12-20 巡检：轻量看未认领新消息（不标记），供在途 worker 发送时顺手认领，省一次冷启动串行排队（实测 claim 88.6s）
+    const exclude = new Set(args);
+    const newerUnclaimed = loadInbox().messages
+      .filter((m) => !m.forwardedAt && !m.repliedAt && !exclude.has(m.id))
+      .map((m) => ({ id: m.id, scene: m.scene || "group", kind: m.kind || null, complexity: m.complexity || null, text: String(m.text || "").slice(0, 80), receivedAt: m.receivedAt, hasAttachments: !!(m.attachments && m.attachments.length) }));
+    console.log(JSON.stringify({ newerUnclaimed }));
   }
   else if (cmd === "fetch-media") { // 附件落盘兜底（守护收到即下载，worker 认领时若 localPath 缺失再调）
     const atts = await fetchMessageMedia(args[0], args[1] ? Number(args[1]) : Infinity, { deadlineMs: 30_000, retries: 0 }); // 可带上限，如 fetch-media <id> 3 只取前3个（图片优先）

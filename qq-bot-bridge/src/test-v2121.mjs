@@ -32,7 +32,7 @@ console.log(`test-v2121 ok, context-pack=${bytes}B`);
 import { parseMergedForward, mergedSummary } from "./merged.mjs";
 const sample = `[群聊的聊天记录]
 === 消息 1 ===
-[发送者] 群主
+[发送者] 无名小道丶墨
 [附件1] 类型:图片 文件名:B1870A33.jpg 尺寸:1080x1920 大小:265.6KB URL:https://example.com/a.jpg?x=1
 
 === 消息 2 ===

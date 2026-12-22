@@ -83,7 +83,7 @@ test("client sends expected QR, updates, and text requests", async () => {
 test("honors server longpolling_timeout_ms and treats local timeout as empty round", async () => {
   assert.equal(normalizeLongPollTimeoutMs(35000), 35000);
   assert.equal(normalizeLongPollTimeoutMs(1000), 5000);
-  assert.equal(normalizeLongPollTimeoutMs(999999), 120000);
+  assert.equal(normalizeLongPollTimeoutMs(999999), 60000);
   assert.equal(normalizeLongPollTimeoutMs("nope"), null);
 
   let call = 0;

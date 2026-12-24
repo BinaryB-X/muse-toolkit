@@ -1,4 +1,4 @@
-# Neko Muse Toolkit
+# muse-toolkit
 
 一套给 [Muse](https://muse.ai) 个人智能体用的自建工具集：把 QQ、微信等外部消息渠道桥接到 Muse，让同一个 agent 能带着完整记忆与工具在这些渠道里对话，并附带回复速度与实时数据巡检。
 

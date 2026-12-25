@@ -1,0 +1,27 @@
+[Unit]
+Description=Neko QQ bot bridge daemon
+After=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+Type=simple
+WorkingDirectory=/home/hatch/workspace/projects/qq-bot-bridge
+ExecStart=/usr/bin/node /home/hatch/workspace/projects/qq-bot-bridge/src/cli.mjs serve
+Environment=HOME=/home/hatch
+Environment=PATH=/opt/hatch/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=HTTP_PROXY=http://hatch-egress-proxy:3128 HTTPS_PROXY=http://hatch-egress-proxy:3128
+Environment=http_proxy=http://hatch-egress-proxy:3128 https_proxy=http://hatch-egress-proxy:3128
+Environment=ALL_PROXY=http://hatch-egress-proxy:3128 all_proxy=http://hatch-egress-proxy:3128
+Environment=NODE_USE_ENV_PROXY=1
+Environment=NODE_EXTRA_CA_CERTS=/run/hatch/egress-tls/ca-bundle.pem
+Restart=on-failure
+RestartPreventExitStatus=3
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+StandardOutput=append:/home/hatch/workspace/projects/qq-bot-bridge/state/listener.log
+StandardError=append:/home/hatch/workspace/projects/qq-bot-bridge/state/listener.log
+
+[Install]
+WantedBy=default.target

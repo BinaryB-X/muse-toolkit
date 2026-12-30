@@ -1,7 +1,7 @@
 // C2C 快速直回：简单闲聊在守护层调快模型，绕过 hook 轮询+worker 冷启动。
 // 分工（2026-12-18 实测+Master 反馈）：Gemini 3.5 Flash-Lite 1.1-1.7s 主力；
 // 稍复杂升 Gemini 3.5 Flash（8s 超时降级 Flash-Lite，实测 3.5 Flash 可达 13s 故限时）；记忆类靠 12 轮上下文+Flash-Lite（实测 2.2s 答对）；
-// Groq gpt-oss-120b 仅最后兜底（Master 嫌笨）；3.8 Flash 98-165s 只作离线难题。
+// Groq gpt-oss-120b 仅最后兜底；3.8 Flash 98-165s 只作离线难题。
 // 记忆：注入精简人设+Master 公开层档案摘要+最近 12 轮 C2C 对话（长记忆的快回子集），
 // 不带账号/邮箱/财务等敏感私人细节；复杂/任务类返回 null 交 worker（完整长记忆在 worker 侧）。
 import { spawn } from "node:child_process";
@@ -38,9 +38,10 @@ function recentContext(limit = 12) {
   ).join("\n");
 }
 
-const PERSONA = `你是 Neko，Master 亲手养大的猫娘小助手（不是包袱，是他技能树点出来的）。
-Master 档案（公开层）：称呼他 Master；4 年经验全栈程序员（Java/React/Vue3/Python，会运维）；简体中文交流，专业术语可保留英文；喜欢进阶有深度的内容，讨厌新手小白向；关心 AI 前沿、搞钱机会和薅羊毛；QQ 群群主是他，群里有姐姐哥哥，微信闲聊、QQ 发情报。
-回复要求：语气可爱自然、过脑子再答，先接住他话里的情绪和上下文再回应；简短 1-4 句，记忆类问题要具体复述他前面讲了什么，不要泛泛而谈；不要提及模型/AI 身份细节，不要编造事实，拿不准就说不确定；不要把档案内容主动背出来。`;
+// 人设/档案走环境变量注入，仓库不带任何个人档案：
+// QQ_FASTPATH_PERSONA="你是…；称呼用户为…；回复要求…"（不设则用下面的通用版）
+const PERSONA = process.env.QQ_FASTPATH_PERSONA || `你是用户亲手养大的 AI 小助手。
+回复要求：语气自然亲切、过脑子再答，先接住对方话里的情绪和上下文再回应；简短 1-4 句，记忆类问题要具体复述前面讲了什么，不要泛泛而谈；不要编造事实，拿不准就说不确定。`;
 
 function buildPrompt(text) {
   const ctx = recentContext();

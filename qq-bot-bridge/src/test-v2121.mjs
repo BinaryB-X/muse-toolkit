@@ -10,6 +10,16 @@ assert.equal(classifyComplexity("帮我生成一张图", []), "high");
 // 17:16 巡检同步：疑问式跟进/健康风险/指代刚发媒体判 high
 assert.equal(classifyComplexity("如果是菌丝这些菌丝会不会至病", []), "high");
 assert.equal(classifyComplexity("墙边就刚刚给你发的图片", []), "high");
+// 2026-12-23 巡检同步微信：链接/看一下/价格指代跟进判 high
+assert.equal(classifyComplexity("https://nodeseek.com/post-1149783-1", []), "high");
+assert.equal(classifyComplexity("看一下这一篇", []), "high");
+assert.equal(classifyComplexity("对的18美元一年那个是啥", []), "high");
+// 2026-12-27 巡检同步微信：外部评审反馈整类判 high
+assert.equal(classifyComplexity("大师点评了几个你需要改的地方", []), "high");
+assert.equal(classifyComplexity("以后巡检时间调到上午十点", []), "high");
+assert.equal(classifyComplexity("把晚报改到九点发", []), "high");
+assert.equal(classifyComplexity("定时任务改一下", []), "high");
+assert.equal(classifyComplexity("这几个地方改一下", []), "high");
 assert.equal(classifyComplexity("哈哈哈有道理", []), "low");
 assert.equal(classifyComplexity("对咯", []), "low");
 

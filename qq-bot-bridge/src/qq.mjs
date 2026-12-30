@@ -79,12 +79,13 @@ export async function sendGroupText(groupOpenid, content) {
 }
 
 // 被动回复：带 msg_id 回复群消息（不占主动配额）；失败由调用方降级主动发送。
-export async function replyGroupText(groupOpenid, content, msgId, msgSeq) {
+export async function replyGroupText(groupOpenid, content, msgId, msgSeq, eventId) {
   if (!groupOpenid) throw new Error("缺少 group_openid");
   if (!content?.trim()) throw new Error("内容为空");
   // msg_seq 由 pipeline.nextMsgSeq 严格递增分配（v2.6）；未传时省略，官方默认 1
-  const body = { msg_type: 0, content, msg_id: msgId };
-  if (msgSeq != null) body.msg_seq = msgSeq;
+  const body = { msg_type: 0, content };
+  if (msgId) { body.msg_id = msgId; if (msgSeq != null) body.msg_seq = msgSeq; }
+  else if (eventId) body.event_id = eventId; // 按钮回调被动回复
   return api(`/v2/groups/${encodeURIComponent(groupOpenid)}/messages`, {
     method: "POST",
     body: JSON.stringify(body),
@@ -105,8 +106,9 @@ export function saveGroup(groupOpenid, sourceEvent) {
 // ---- v2.0 完整能力（官方 api-v2）----
 import { readFileSync as _rf, statSync as _stat } from "node:fs";
 import { basename as _bn } from "node:path";
-async function sendMsg(path, body, msgId, msgSeq) {
+async function sendMsg(path, body, msgId, msgSeq, eventId) {
   if (msgId) { body.msg_id = msgId; if (msgSeq != null) body.msg_seq = msgSeq; }
+  else if (eventId) body.event_id = eventId; // INTERACTION_CREATE 被动回复（与 msg_id 二选一）
   return api(path, { method: "POST", body: JSON.stringify(body) });
 }
 export const groupPath = g => `/v2/groups/${encodeURIComponent(g)}/messages`;
@@ -115,9 +117,78 @@ export async function sendGroupMarkdown(g, md, msgId, keyboard, msgSeq) {
   const b = { msg_type: 2, markdown: { content: md } }; if (keyboard) b.keyboard = keyboard;
   return sendMsg(groupPath(g), b, msgId, msgSeq);
 }
-export async function sendC2CText(u, content, msgId, msgSeq) { return sendMsg(c2cPath(u), { msg_type: 0, content }, msgId, msgSeq); }
-export async function sendC2CMarkdown(u, md, msgId, keyboard, msgSeq) {
+// v2.14.0 自动建议 suggest_prompt（官方 2026-12-18 新增，仅单聊文本/Markdown）：
+// 格式 [{text}]，最多 3 条、每条 ≤20 汉字、不能为空。入参可为字符串数组或 {text} 数组；
+// 空/空白过滤、超长截断到 20 字、去重、封顶 3 条；无有效建议返回 undefined（不带字段）。
+export function normalizeSuggest(suggest) {
+  if (!Array.isArray(suggest)) return undefined;
+  const seen = new Set(); const out = [];
+  for (const item of suggest) {
+    const raw = typeof item === "string" ? item : item?.text;
+    const text = String(raw ?? "").trim().slice(0, 20);
+    if (!text || seen.has(text)) continue;
+    seen.add(text); out.push({ text });
+    if (out.length >= 3) break;
+  }
+  return out.length ? out : undefined;
+}
+// v2.14.1 内嵌键盘 keyboard（Markdown 消息底部按钮）；v2.14.2 Master 反馈两问题修复：
+// ①选项颜色不一致有倾向性 → 默认全部同色 style=1 蓝线框（spec 里的 style 忽略，
+//   统一颜色可用 opts.style 改，如 0 灰线框；opts.allowStyles=true 才保留逐按钮配色）；
+// ②指令按钮点后不消失可重复按 → 默认改回调按钮 action.type=1 + 同 group_id
+//   （官方：同组一个被操作后其余变灰不可点）+ visited_label「已选·label」，
+//   点击走 INTERACTION_CREATE 注入 inbox（见 interaction.mjs）；
+//   opts.mode="command" 保留旧指令版（type=2 enter 直发，无变灰）。
+// 入参：字符串 'label|data;label2|data2'（; 分按钮，全部一行；字面 \n 分行；
+// 第三段 style 仅 allowStyles 时生效）或数组 [{label,data}] / 二维数组分行。
+// 校验：label≤10字截断、空过滤、每行≤5 个、≤5 行、data 缺省=label；无有效按钮 undefined。
+import { randomBytes } from "node:crypto";
+import { encodeButtonData } from "./interaction.mjs";
+export function buildKeyboard(spec, opts = {}) {
+  if (!spec) return undefined;
+  const mode = opts.mode === "command" ? "command" : "callback";
+  const uniformStyle = [0, 1, 3, 4].includes(opts.style) ? opts.style : 1;
+  const groupId = opts.groupId || `g${Date.now().toString(36)}${randomBytes(3).toString("hex")}`;
+  let rows;
+  if (typeof spec === "string") {
+    rows = spec.split(/\\n|\n/).map(line => line.split(";").map(s => {
+      const [label, data, style] = s.split("|").map(x => x?.trim());
+      return { label, data, style: style === undefined ? undefined : Number(style) };
+    }));
+  } else if (Array.isArray(spec)) {
+    rows = Array.isArray(spec[0]) ? spec : [spec];
+  } else return undefined;
+  const outRows = []; let n = 0;
+  for (const row of rows.slice(0, 5)) {
+    const buttons = [];
+    for (const b of (row || []).slice(0, 5)) {
+      const label = String(b?.label ?? "").trim().slice(0, 10);
+      if (!label) continue;
+      const style = opts.allowStyles && [0, 1, 3, 4].includes(b?.style) ? b.style : uniformStyle;
+      const choice = String(b?.data ?? label).trim() || label;
+      buttons.push(mode === "callback" ? {
+        id: `${groupId}_${++n}`,
+        group_id: groupId,
+        render_data: { label, visited_label: `已选·${label}`.slice(0, 10), style },
+        action: { type: 1, permission: { type: 2 }, data: encodeButtonData(groupId, choice) },
+      } : {
+        id: `btn_${++n}`,
+        render_data: { label, visited_label: label, style },
+        action: { type: 2, permission: { type: 2 }, data: choice, enter: true },
+      });
+    }
+    if (buttons.length) outRows.push({ buttons });
+  }
+  return outRows.length ? { content: { rows: outRows } } : undefined;
+}
+export async function sendC2CText(u, content, msgId, msgSeq, suggest, eventId) {
+  const b = { msg_type: 0, content };
+  const sp = normalizeSuggest(suggest); if (sp) b.suggest_prompt = sp;
+  return sendMsg(c2cPath(u), b, msgId, msgSeq, eventId);
+}
+export async function sendC2CMarkdown(u, md, msgId, keyboard, msgSeq, suggest) {
   const b = { msg_type: 2, markdown: { content: md } }; if (keyboard) b.keyboard = keyboard;
+  const sp = normalizeSuggest(suggest); if (sp) b.suggest_prompt = sp;
   return sendMsg(c2cPath(u), b, msgId, msgSeq);
 }
 // typing 不带 msg_id（v2.6）：避免占用被动回复配额与 msg_seq=1，ACK 才能占 seq=1

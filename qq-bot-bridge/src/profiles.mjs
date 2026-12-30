@@ -1,6 +1,6 @@
 // 成员档案（学 AstrBot 按用户记忆/会话隔离设计，只学设计）：
 // 以 member_openid 为键自动建档，记录称呼、角色、互动统计与偏好备注。
-// 家人档案文件在 ~/memory/people/qq-姐姐.md / qq-哥哥.md，本模块只存运行态索引。
+// 家人档案文件在 ~/memory/people/ 下（文件名按角色），本模块只存运行态索引。
 import { readFileSync, writeFileSync, mkdirSync, chmodSync, renameSync, appendFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";

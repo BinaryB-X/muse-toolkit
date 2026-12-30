@@ -187,6 +187,18 @@ clone 本体+group_context/proactive_chat/smart_wakeup(灵犀) 到 ~/workspace/r
 - 看门狗：hook 已认领超 120s 未回复补唤醒一次（stale_retry，防重复），worker 先确认未回复再简短接住。
 - 验证：回归 test-v28..v2121 全过；守护重启 v2.12.2 connected。预期大合并转发 total 约 25-40s（claim~6s+抽样读图+生成），下载不再阻塞回复。
 
+## v2.14.2 keyboard 回调按钮同色+点后变灰（2026-12-28，Master 反馈演示两问题）
+- 问题：v2.14.1 指令按钮（action.type=2）点后不消失可重复按；演示主次配色（蓝底白字+灰线框）有倾向性。
+- 修①同色：`buildKeyboard` 默认全部 style=1 蓝线框，spec 里的逐按钮 style 忽略（`opts.style` 可统一改 0 灰框，`opts.allowStyles` 才保留配色）。
+- 修②回调版默认：action.type=1 + 全按钮同 `group_id`（官方：同组一个被操作后其余变灰不可点）+ `visited_label=已选·label`；data 编码 `neko_cb:<groupId>:<choice>`（src/interaction.mjs）。守护 INTERACTION intent（1<<26）本已订阅：type=11 先 3 秒内 PUT /interactions/{id} 应答，再把选择注入 inbox（kind=button_choice、text=choice、外层 event_id 供 reply-to 被动回复）走正常 worker 链路；同组只处理第一次（state/button-choice-groups.json 持久账本 7 天/500 组），重复点击/重放幂等忽略。
+- CLI：`c2c-md --buttons '不错;先不用'` 默认回调版（`--callback-buttons` 同义，`--button-style 0` 统一灰框）；`--command-buttons` 保留旧指令版（点击直发文本、不变灰）。
+- 验证：test-v2141 更新（同色/回调/指令版）+ test-v2142 新增（编解码/同组幂等/C2C+群事件注入）全过；全量回归其余全过，唯 test-v2121 旧阈值失败（同前，无关）。守护重启 v2.14.2 connected/RESUMED；真实私聊演示 sent 2026-12-28T23:29:38+08:00（两按钮同色），点后变灰与选择注入待 Master 点击实测。
+## v2.14.3 按钮选择前置 ACK（2026-12-28，Master 反馈点了没前置文本）
+- 问题：回调按钮选择落 inbox 后无接单回执，与普通 C2C 文本（守护层秒级 ACK）不一致，Master 点完看不到任何返回值。
+- 修：单聊按钮选择落 inbox 后守护立即发零 token 脚本 ACK「收到啦，选了「X」，我这就处理~」+ typing；走主动发送（不带 msg_id/event_id），不占 event_id 被动配额、不分配 msg_seq，worker 正式回复仍走 event_id 通道不冲突。35s 进度/180s 超时提示对按钮记录同样改主动发送。群聊按钮不开 ACK 防刷屏（与普通群消息一致）。
+- 幂等：同组重复点击已被 claimButtonGroup 拦截不注入，added/ackAt 双兜底，不重复 ACK。
+- 验证：test-v2143 新增（文案/截断/单聊判定/开关/幂等/群聊不开）全过；全量回归其余全过，唯 test-v2121 旧阈值失败（同前，无关）。守护重启 v2.14.3 connected/RESUMED；演示 sent 2026-12-28T23:34:01+08:00，Master 点击「有前置了」后按钮 ACK 1185ms 发出，实测通过。
+
 ## v2.12.3 文件类附件接收修复（2026-12-18，Master 实测「优化一下接收」）
 - 根因：以「文件」形式发送的视频/图片，官方 content_type 是字面量 `file`（非 video/mp4），旧 media 过滤器只认 image/*、video/*，这类附件被直接跳过从未下载，worker 只看到文件名（实测 VID_20230205_101307.mp4 两次取不到）。
 - 修：media.mjs 按 content_type+文件名扩展名判 kind（image/video/audio/file），file 类一律落盘、视频抽帧（第10帧失败退 0.5s 帧）；合并转发文件类同样落盘；claim/fetch-media 输出带 kind/bytes/downloadError。
@@ -206,3 +218,15 @@ clone 本体+group_context/proactive_chat/smart_wakeup(灵犀) 到 ~/workspace/r
 - 持久去重：seen-msg-ids.json 24h/1000 条环形表防 Resume 重放；入站媒体 SSRF 私网/环回/元数据拦截（重定向逐跳复检）。
 - 未做：内联键盘审批（过度设计，文字指令替代）、重连慢探/睡眠唤醒（云端常驻无此场景）。
 - 验证：test-v2131 新增，9 个测试文件全过；守护重启 v2.13.1 RESUMED、心跳 ACK 正常。
+
+## v2.14.0 单聊自动建议 suggest_prompt（2026-12-28，Master 批准更新）
+- 接入 QQ 官方 2026-12-18 新增 `suggest_prompt`：单聊文本/Markdown 消息可带最多 3 条自动建议（每条 ≤20 汉字、不能为空），格式 `[{text}]`，用户点击后直接作为消息发送。群聊不支持、行为不变。
+- `src/qq.mjs`：新增 `normalizeSuggest()`（空/空白过滤、超长截断 20 字、去重、封顶 3 条、无有效建议不带字段）；`sendC2CText(u, content, msgId, msgSeq, suggest)`、`sendC2CMarkdown(u, md, msgId, keyboard, msgSeq, suggest)` 支持可选 suggest 数组（字符串或 {text}）。
+- CLI：`c2c-send <openid> --suggest 'a|b|c' '<文本>'`、`c2c-md <openid> --suggest 'a|b' '<Markdown>'`（降级纯文本同样带建议）；`reply-to <msg_id> --suggest 'a|b' '<文本>'` 单聊回复时建议挂最后一段，群聊忽略。
+- 验证：新增 src/test-v214.mjs（格式/过滤/截断/封顶/去重）全过；其余回归全过，唯 test-v2121 因群上下文活数据涨至 7516B 超旧 6000B 阈值失败，与本次改动无关（待单独修阈值/裁剪）。守护重启 v2.14.0 验证与真实私聊演示见工具箱 changelog。
+
+## v2.14.1 内嵌键盘 keyboard 按钮（2026-12-28，Master 反馈 suggest_prompt 选项框丑）
+- suggest_prompt 样式由 QQ 客户端固定渲染、发送方只能定文案；改用 Markdown+keyboard 内嵌按钮替代：`render_data.style` 0灰线框/1蓝线框/3白底红字/4蓝底白字，`action.type=2` 指令按钮 `enter=true` 单聊点击直接发送，`permission.type=2` 所有人可点。suggest_prompt 现有行为不动，两者可并存。
+- `src/qq.mjs` 新增 `buildKeyboard(spec)`：字符串 `'label|data|style;...'`（`\n` 分行）或数组/二维数组；label≤10字截断、空过滤、style 白名单外回退 1、每行≤5/≤5行、data 缺省=label、无有效按钮返回 undefined。
+- CLI：`c2c-md <openid> --buttons '不错|不错|4;先不用|先不用|0' '<Markdown>'`；带按钮时不降级纯文本，接口拒绝（如自定义按钮未开通）如实暴露错误码不静默丢按钮。
+- 验证：新增 src/test-v2141.mjs 全过；回归其余全过，唯 test-v2121 旧阈值失败（同 v2.14.0 记录，与本次无关）。真实 QQ 私聊演示 keyboard 版发送成功（sent 回执 2026-12-28T23:24:00+08:00，蓝底白字「不错」+灰线框「先不用」），自定义按钮权限已开通、无报错；客户端渲染待 Master 目视确认。

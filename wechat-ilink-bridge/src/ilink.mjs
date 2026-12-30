@@ -143,14 +143,31 @@ export class ILinkClient {
     this.nextLongPollTimeoutMs = DEFAULT_LONG_POLL_TIMEOUT_MS;
   }
 
-  async post(endpoint, body, { token = this.token, timeoutMs = 15_000, label = endpoint } = {}) {
-    const response = await this.fetchImpl(`${this.baseUrl}/${endpoint}`, {
-      method: "POST",
-      headers: buildHeaders({ token, json: true }),
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
+  async post(endpoint, body, { token = this.token, timeoutMs = 15_000, label = endpoint, closeConnection = false } = {}) {
+    // #013: AbortSignal covers fetch + body read; Promise.race is the
+    // hard backstop if abort itself is swallowed by a half-open proxy
+    // socket. Race firing = undici/socket wedged -> caller exits.
+    const headers = buildHeaders({ token, json: true });
+    if (closeConnection) headers.Connection = "close";
+    const work = (async () => {
+      const response = await this.fetchImpl(`${this.baseUrl}/${endpoint}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      return parseJsonResponse(response, label);
+    })();
+    let timer;
+    const hard = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const e = new Error(`${label} hard timeout ${timeoutMs + 10_000}ms`);
+        e.code = "HARD_TIMEOUT";
+        reject(e);
+      }, timeoutMs + 10_000);
     });
-    return parseJsonResponse(response, label);
+    try { return await Promise.race([work, hard]); }
+    finally { clearTimeout(timer); }
   }
 
   async fetchQrCode() {
@@ -194,6 +211,7 @@ export class ILinkClient {
         {
           timeoutMs: this.nextLongPollTimeoutMs + LONG_POLL_GRACE_MS,
           label: "getupdates",
+          closeConnection: true,
         },
       );
       // Honor the server-suggested window for the next long poll.
@@ -240,7 +258,7 @@ export class ILinkClient {
         status,
         base_info: buildBaseInfo(),
       },
-      { timeoutMs: 10_000, label: "sendtyping" },
+      { timeoutMs: 5_000, label: "sendtyping" },
     );
   }
 
@@ -263,7 +281,7 @@ export class ILinkClient {
         },
         base_info: buildBaseInfo(),
       },
-      { label: "sendmessage" },
+      { label: "sendmessage", timeoutMs: 20_000 },
     );
     if (result.ret !== undefined && result.ret !== 0) {
       throw new Error(`sendmessage failed with ret=${result.ret}`);

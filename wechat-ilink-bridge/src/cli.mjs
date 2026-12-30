@@ -15,11 +15,12 @@ import { downloadInboundImageToFile, sendImageFile } from "./media.mjs";
 import { createMediaJobRunner, finalizeInterruptedMedia } from "./media-jobs.mjs";
 import { TypingManager, cancelTyping } from "./typing.mjs";
 import { summarizeLatency } from "./metrics.mjs";
-import { classifyComplexity } from "./complexity.mjs";
+import { classifyComplexity, classifyWithInFlight } from "./complexity.mjs";
 import { parseQuote, resolveQuoteLocal } from "./quote.mjs";
 import { recordLatency, readLatency, latencySummary } from "./latency.mjs";
 import { acquireServeLock } from "./serve-lock.mjs";
 import { autoMergeTargets, newerUnclaimed, olderPending } from "./merge.mjs";
+import { acquireSendLocks, releaseSendLocks, logDuplicateSuppressed } from "./send-fence.mjs";
 
 // 发送前硬护栏(2026-12-21 巡检,见 merge.mjs newerUnclaimed):
 // 有更新未认领消息时拒绝发送,把新消息内容抛回 worker 合并处理,
@@ -63,6 +64,7 @@ const inboxStore = new JsonStateStore(path.join(stateDir, "inbox.json"));
 const healthStore = new JsonStateStore(path.join(stateDir, "health.json"));
 const metricsStore = new JsonStateStore(path.join(stateDir, "metrics.json"));
 const inboxLockPath = path.join(stateDir, "inbox.lock");
+const sendLockDir = path.join(stateDir, "send-locks");
 const serveLockPath = path.join(stateDir, "serve.lock");
 const pinPath = path.join(stateDir, "pin.txt");
 const qrPngPath = path.resolve(projectDir, "../../your_files/wechat-clawbot-bind-qr.png");
@@ -287,6 +289,38 @@ async function withInboxLock(fn) {
   }
 }
 
+// 发送前幂等栅栏(2026-12-27,#007 c):终态回复在 inbox 锁内先查
+// repliedAt 再原子上 send-locks,补唤醒的重复 worker 在此被拒并记
+// duplicate_reply_suppressed,不会二次发送。--also 中已回复的条目
+// 已关单直接跳过(不堵 primary);未回复的 --also/自动合并目标一并
+// 上锁,任一被他人持有则整单放弃。有意附带图/补充说明用
+// --allow-supplementary 跳过 repliedAt 检查,但仍受在途锁约束。
+// progress 与主动 send 不进此栅栏(不锁终态)。
+function fenceTerminalSend(inbox, primary, alsoIds = [], { allowSupplementary = false } = {}) {
+  if (primary.repliedAt && !allowSupplementary) {
+    logDuplicateSuppressed(stateDir, { id: primary.id, reason: "already_replied" });
+    throw new Error(
+      `DUPLICATE_REPLY_SUPPRESSED id=${primary.id} reason=already_replied: 该消息已回复,已拒绝重复发送。` +
+      `若你是补唤醒的重复处理,直接停手不要重发;仅当确为有意附带图片/补充说明时,才加 --allow-supplementary。`,
+    );
+  }
+  const explicit = alsoIds
+    .map((id) => inbox.messages.find((item) => item.id === id))
+    .filter((item) => item && item.id !== primary.id && !item.repliedAt);
+  const auto = autoMergeTargets(inbox.messages, primary)
+    .filter((item) => !explicit.some((e) => e.id === item.id));
+  const targetIds = [primary.id, ...explicit.map((t) => t.id), ...auto.map((t) => t.id)];
+  const lock = acquireSendLocks(sendLockDir, targetIds);
+  if (!lock.ok) {
+    logDuplicateSuppressed(stateDir, { id: lock.conflictId, primaryId: primary.id, reason: "send_lock_held" });
+    throw new Error(
+      `DUPLICATE_REPLY_SUPPRESSED id=${lock.conflictId} primary=${primary.id} reason=send_lock_held: ` +
+      `已有 worker 正在发送该批次回复,已拒绝重复发送,直接停手不要重发。`,
+    );
+  }
+  return { targetIds, lock };
+}
+
 // Background image downloads: records land in the inbox first with
 // mediaPending=true, then attachments are filled in atomically as each
 // download finishes. A slow CDN therefore blocks neither same-batch text,
@@ -385,7 +419,12 @@ async function pollOnce(client, account, typing = null) {
         mediaPendingCount: entry.imageItems.length,
         mediaStatus: entry.imageItems.length ? "pending" : "none",
         mediaReadyAt: null,
-        complexity: quote ? "high" : classifyComplexity(text, entry.imageItems),
+        // 在途 high 上下文继承（2026-12-24 巡检）：同批先到条目已在
+        // inbox.messages 中，连发跟进与任务进行中追加都按 high 计。
+        complexity: quote ? "high" : classifyWithInFlight(text, entry.imageItems, inbox.messages, {
+          fromUserId: message.from_user_id,
+          receivedAt,
+        }),
         receivedAt,
         typingAt: entry.typingAt || null,
         hookWokenAt: null,
@@ -545,7 +584,17 @@ async function serve() {
       console.log(`MEDIA_INTERRUPTED_FINALIZED count=${finalized}`);
     }
   });
-  healthStore.write({ status: "listening", pid: process.pid, updatedAt: new Date().toISOString() });
+  // #013: reset health baseline before first poll so the hook never
+  // reads a dead predecessor's stale lastSuccessPollAt and insta-kills us.
+  const startedAtMs = Date.now();
+  let lastSuccessPollAtMs = null;
+  let lastThawAtMs = null;
+  const writeHealth = (extra) => healthStore.write({
+    pid: process.pid, startedAt: startedAtMs,
+    lastSuccessPollAt: lastSuccessPollAtMs, lastThawAt: lastThawAtMs,
+    updatedAt: new Date().toISOString(), ...extra,
+  });
+  writeHealth({ status: "listening", failures: 0 }); // status kept listening for hook compat; startedAt is baseline
   console.log(`${new Date().toISOString()} SERVING pid=${process.pid}`);
 
   // Self-watchdog: a hung fetch (proxy socket ignoring abort) once froze
@@ -557,18 +606,26 @@ async function serve() {
   // recovery fires first instead of all three racing at 180s
   // (2026-12-22 19:16 patrol woke on a daemon the hook was already
   // zombie-killing in the same second).
-  let lastProgressAt = Date.now();
+  // #013 watchdog: key on last SUCCESSFUL poll (not loop progress);
+  // 180s in-process, hook兜底 240s. Wall-jump ticker: delta>30s means
+  // host thawed, sockets likely half-open -> exit for fresh restart.
+  let lastTickWallMs = Date.now();
   const watchdog = setInterval(() => {
-    if (!stopping && Date.now() - lastProgressAt > 120_000) {
-      console.error(`${new Date().toISOString()} WATCHDOG_EXIT no progress ${Date.now() - lastProgressAt}ms`);
+    const now = Date.now();
+    if (!stopping && now - lastTickWallMs > 30_000) {
+      console.error(`${new Date().toISOString()} WALL_JUMP_EXIT delta=${now - lastTickWallMs}ms`);
       process.exit(1);
     }
-  }, 15_000);
+    lastTickWallMs = now;
+    if (!stopping && now - (lastSuccessPollAtMs ?? startedAtMs) > 180_000) {
+      console.error(`${new Date().toISOString()} WATCHDOG_EXIT no successful poll ${now - (lastSuccessPollAtMs ?? startedAtMs)}ms`);
+      process.exit(1);
+    }
+  }, 2_000);
   watchdog.unref?.();
 
   try {
     while (!stopping) {
-      lastProgressAt = Date.now();
       const pollStartedAt = Date.now();
       try {
         await pollOnce(client, account, typing);
@@ -577,33 +634,32 @@ async function serve() {
         // the server returns instantly instead of long-polling.
         const elapsed = Date.now() - pollStartedAt;
         if (elapsed < 250 && !stopping) await sleep(250 - elapsed);
-        healthStore.write({
-          status: "listening",
-          pid: process.pid,
-          updatedAt: new Date().toISOString(),
-        });
+        lastSuccessPollAtMs = Date.now();
+        writeHealth({ status: "listening", failures: 0 });
       } catch (error) {
         failures += 1;
         const sessionPaused = error.ret === -14 || error.errcode === -14;
         const delayMs = sessionPaused
           ? 60 * 60_000
-          : Math.min(60_000, 1000 * 2 ** Math.min(failures, 6));
-        healthStore.write({
+          : Math.min(15_000, 1000 * 2 ** Math.min(failures, 4));
+        writeHealth({
           status: sessionPaused ? "session_paused" : "error",
-          pid: process.pid,
           failures,
           error: error.message,
+          errorCode: error.code || error.cause?.code || null,
           retryAt: new Date(Date.now() + delayMs).toISOString(),
-          updatedAt: new Date().toISOString(),
         });
-        console.error(`${new Date().toISOString()} POLL_ERROR failures=${failures} delayMs=${delayMs} error=${error.message}`);
-        if (!sessionPaused && failures >= 10) {
+        console.error(`${new Date().toISOString()} POLL_ERROR failures=${failures} delayMs=${delayMs} error=${error.message} cause=${error.code || error.cause?.code || "-"}`);
+        if (error.code === "HARD_TIMEOUT") {
+          console.error("HARD_TIMEOUT_EXIT socket wedged, exiting for fresh restart");
+          process.exit(1);
+        }
+        if (!sessionPaused && failures >= 5) {
           console.error("POLL_ERROR_ESCALATE exiting for fresh restart");
           process.exit(1);
         }
         const waitUntil = Date.now() + delayMs;
         while (!stopping && Date.now() < waitUntil) {
-          lastProgressAt = Date.now();
           await sleep(Math.min(1000, waitUntil - Date.now()));
         }
       }
@@ -621,9 +677,11 @@ async function serve() {
   }
 }
 
-async function sendReply(text, messageId = "", { alsoIds = [], progress = false, proactive = false, allowNewer = false, allowOlder = false } = {}) {
+async function sendReply(text, messageId = "", { alsoIds = [], progress = false, proactive = false, allowNewer = false, allowOlder = false, allowSupplementary = false } = {}) {
   const account = loadAccount();
   const client = new ILinkClient({ baseUrl: account.baseUrl, token: account.botToken });
+  const terminal = Boolean(messageId && !progress && !proactive);
+  let fence = null;
   // Resolve the record under the lock, but send outside it so a slow
   // network call cannot block mark-forwarded or the listener.
   const record = await withInboxLock(async () => {
@@ -641,16 +699,28 @@ async function sendReply(text, messageId = "", { alsoIds = [], progress = false,
     if (found && messageId && !progress && !proactive && !allowOlder) {
       assertNoOlderPending(inbox, found, alsoIds);
     }
+    // 幂等栅栏:查 repliedAt + 原子上锁都在 inbox 锁内完成。
+    if (found && terminal) {
+      fence = fenceTerminalSend(inbox, found, alsoIds, { allowSupplementary });
+    }
     return found ? { ...found } : null;
   });
   if (!record?.contextToken) {
+    if (fence?.lock) releaseSendLocks(sendLockDir, fence.lock.ids, fence.lock.token);
     throw new Error("No inbound message with context_token for reply");
   }
-  const sent = await client.sendText({
-    toUserId: record.fromUserId,
-    text,
-    contextToken: record.contextToken,
-  });
+  let sent;
+  try {
+    sent = await client.sendText({
+      toUserId: record.fromUserId,
+      text,
+      contextToken: record.contextToken,
+    });
+  } catch (error) {
+    // 发送失败释放锁,补唤醒 worker 可重试;成功则锁留作墓碑。
+    if (fence?.lock) releaseSendLocks(sendLockDir, fence.lock.ids, fence.lock.token);
+    throw error;
+  }
   if (proactive) {
     // 主动报告不关单、不改 replyText、不落延迟账（不是对某条消息的回复）。
     console.log(`SENT_PROACTIVE id=${record.id}`);
@@ -670,14 +740,13 @@ async function sendReply(text, messageId = "", { alsoIds = [], progress = false,
       return;
     }
     const now = new Date().toISOString();
-    // 显式 --also + 自动合并兜底(连发 low 旧条目,见 merge.mjs)。
-    const explicit = alsoIds
+    // 关单目标以发送前栅栏锁定的集合为准(显式 --also + 自动合并),
+    // 与上锁范围一致,不在发送后重新猜测。
+    const targetIds = fence?.targetIds?.length ? fence.targetIds : [stored.id];
+    const targets = targetIds
       .map((id) => inbox.messages.find((item) => item.id === id))
-      .filter((item) => item && item.id !== stored.id && !item.repliedAt);
-    const auto = autoMergeTargets(inbox.messages, stored)
-      .filter((item) => !explicit.some((e) => e.id === item.id));
-    const merged = explicit.length + auto.length > 0;
-    const targets = [stored, ...explicit, ...auto];
+      .filter(Boolean);
+    const merged = targets.length > 1;
     const wasReplied = new Map(targets.map((t) => [t.id, Boolean(t.repliedAt)]));
     for (const target of targets) {
       target.replyText = text;
@@ -696,37 +765,44 @@ async function sendReply(text, messageId = "", { alsoIds = [], progress = false,
   console.log(progress ? `SENT_PROGRESS id=${record.id}` : `SENT id=${record.id}`);
 }
 
-async function sendImageReply(messageId, filePath, { alsoIds = [], allowNewer = false, allowOlder = false } = {}) {
+async function sendImageReply(messageId, filePath, { alsoIds = [], allowNewer = false, allowOlder = false, allowSupplementary = false } = {}) {
   const account = loadAccount();
   const client = new ILinkClient({ baseUrl: account.baseUrl, token: account.botToken });
+  let fence = null;
   const record = await withInboxLock(async () => {
     const inbox = loadInbox();
     const found = inbox.messages.find((item) => item.id === messageId) || null;
     if (found && !allowNewer) assertNoNewerUnclaimed(inbox, found);
     if (found && !allowOlder) assertNoOlderPending(inbox, found, alsoIds);
-    return found;
+    // 图片回复同样是终态:幂等栅栏(附带图走 --allow-supplementary)。
+    if (found) fence = fenceTerminalSend(inbox, found, alsoIds, { allowSupplementary });
+    return found ? { ...found } : null;
   });
   if (!record?.contextToken) {
+    if (fence?.lock) releaseSendLocks(sendLockDir, fence.lock.ids, fence.lock.token);
     throw new Error("No inbound message with context_token for image reply");
   }
-  const sentImage = await sendImageFile(client, {
-    toUserId: record.fromUserId,
-    contextToken: record.contextToken,
-    filePath: path.resolve(filePath),
-  });
+  let sentImage;
+  try {
+    sentImage = await sendImageFile(client, {
+      toUserId: record.fromUserId,
+      contextToken: record.contextToken,
+      filePath: path.resolve(filePath),
+    });
+  } catch (error) {
+    if (fence?.lock) releaseSendLocks(sendLockDir, fence.lock.ids, fence.lock.token);
+    throw error;
+  }
   await withInboxLock(async () => {
     const inbox = loadInbox();
     const stored = inbox.messages.find((item) => item.id === messageId);
     if (!stored) return;
     const now = new Date().toISOString();
-    // 显式 --also + 自动合并兜底(连发 low 旧条目,见 merge.mjs)。
-    const explicit = alsoIds
+    const targetIds = fence?.targetIds?.length ? fence.targetIds : [stored.id];
+    const targets = targetIds
       .map((id) => inbox.messages.find((item) => item.id === id))
-      .filter((item) => item && item.id !== stored.id && !item.repliedAt);
-    const auto = autoMergeTargets(inbox.messages, stored)
-      .filter((item) => !explicit.some((e) => e.id === item.id));
-    const merged = explicit.length + auto.length > 0;
-    const targets = [stored, ...explicit, ...auto];
+      .filter(Boolean);
+    const merged = targets.length > 1;
     const wasReplied = new Map(targets.map((t) => [t.id, Boolean(t.repliedAt)]));
     for (const target of targets) {
       if (target.id === stored.id && sentImage.serverMessageId) {
@@ -759,9 +835,11 @@ async function markForwarded(ids, hookWokenAt = "") {
     for (const message of inbox.messages) {
       if (!ids.includes(message.id)) continue;
       if (!message.complexity) {
-        message.complexity = message.quote ? "high" : classifyComplexity(
+        message.complexity = message.quote ? "high" : classifyWithInFlight(
           message.text,
           message.mediaPending || message.attachments?.length ? [1] : [],
+          inbox.messages.filter((m) => m.id !== message.id),
+          { fromUserId: message.fromUserId, receivedAt: message.receivedAt },
         );
       }
       if (wokenAt && !message.hookWokenAt) message.hookWokenAt = wokenAt;
@@ -874,18 +952,20 @@ try {
     const progress = args.includes("--progress");
     const allowNewer = args.includes("--allow-newer");
     const allowOlder = args.includes("--allow-older");
-    const { alsoIds, rest } = parseAlso(args.filter((a) => a !== "--progress" && a !== "--allow-newer" && a !== "--allow-older"));
+    const allowSupplementary = args.includes("--allow-supplementary");
+    const { alsoIds, rest } = parseAlso(args.filter((a) => a !== "--progress" && a !== "--allow-newer" && a !== "--allow-older" && a !== "--allow-supplementary"));
     const [messageId, ...textParts] = rest;
     const text = textParts.join(" ").trim();
     if (!messageId || !text) throw new Error("send-to requires message id and text");
-    await sendReply(text, messageId, { alsoIds, progress, allowNewer, allowOlder });
+    await sendReply(text, messageId, { alsoIds, progress, allowNewer, allowOlder, allowSupplementary });
   } else if (command === "send-image-to") {
     const allowNewer = args.includes("--allow-newer");
     const allowOlder = args.includes("--allow-older");
-    const { alsoIds, rest } = parseAlso(args.filter((a) => a !== "--allow-newer" && a !== "--allow-older"));
+    const allowSupplementary = args.includes("--allow-supplementary");
+    const { alsoIds, rest } = parseAlso(args.filter((a) => a !== "--allow-newer" && a !== "--allow-older" && a !== "--allow-supplementary"));
     const [messageId, filePath] = rest;
     if (!messageId || !filePath) throw new Error("send-image-to requires message id and image path");
-    await sendImageReply(messageId, filePath, { alsoIds, allowNewer, allowOlder });
+    await sendImageReply(messageId, filePath, { alsoIds, allowNewer, allowOlder, allowSupplementary });
   } else if (command === "close-merged") {
     const [primaryId, ...alsoIds] = args;
     if (!primaryId || !alsoIds.length) throw new Error("close-merged requires primary id and also ids");
@@ -897,7 +977,7 @@ try {
   } else if (command === "status") {
     status();
   } else {
-    console.log("Usage: node src/cli.mjs <login|status|listen|ack-test|serve|mark-forwarded|send-to [--progress] [--allow-newer] [--allow-older] [--also id,id]|send-image-to [--allow-newer] [--allow-older] [--also id,id]|close-merged|send>");
+    console.log("Usage: node src/cli.mjs <login|status|listen|ack-test|serve|mark-forwarded|send-to [--progress] [--allow-newer] [--allow-older] [--allow-supplementary] [--also id,id]|send-image-to [--allow-newer] [--allow-older] [--allow-supplementary] [--also id,id]|close-merged|send>");
     process.exitCode = 2;
   }
 } catch (error) {

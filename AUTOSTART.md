@@ -1,41 +1,54 @@
-# 桥接守护自启动规范（systemd）
+# 桥接守护自启动与自愈规范（2026-12-30 实测修订）
 
-QQ / 微信桥接守护是常驻进程，**必须注册到 Muse guest systemd 自启动队列**，不能只靠 hook 轮询拉起：宿主机停滞/重启后，hook 轮询恢复有空窗（实测约 12 分钟），systemd 在 guest 启动时即拉起守护，`Restart=on-failure` 还能在进程崩溃时秒级重启。hook 自愈保留为第二道防线，两者靠单例锁共存。
+> 旧版结论「systemd 是第一道、hook 是第二道」已被实测推翻：宿主更新是整机
+> 换新 VM，`/etc/systemd/system/` 的 unit 会被清掉，开机时根本没有 unit 可自启。
+> 现在的顺序反过来——**hook 胶水（5 秒）是第一环，systemd timer（1 分钟）是
+> 第二环，systemd unit 本身只是被这两环维护的执行层**。完整实现与安装见
+> [`bridge-ensure/`](bridge-ensure/)，本文只留规范要点。
 
-## 要点
+## 实测事实
 
-1. **guest 实际到达的 target**：Muse guest systemd 只启动最小 `default.target`，不是 `multi-user.target`。unit 的 `[Install] WantedBy=default.target`，挂错 target 等于没自启。先 `systemctl get-default` 确认。
-2. **canonical unit 存 persistent home**：unit 源文件放在项目目录 `systemd/` 下（随 home 持久化），安装到 `/etc/systemd/system/`。`/etc` 在 VM replacement 后可能不保留，见下方兜底。
-3. **绝对路径 + 前台运行**：`ExecStart`/`WorkingDirectory` 用绝对路径，守护前台运行（不要 setsid/daemonize，交给 systemd 监管）。
-4. **Restart 策略**：`Restart=on-failure`、`RestartSec=5`、`StartLimitIntervalSec=600` + `StartLimitBurst=10` 防重启风暴；`KillMode=control-group`、`TimeoutStopSec=30`。
-5. **单例冲突退出码**：QQ 守护发现已有实例时以退出码 3 退出，unit 必须加 `RestartPreventExitStatus=3`，否则与 hook 拉起的实例共存时会重启环。微信守护单例冲突时干净退出（0），`on-failure` 不会重启它。
-6. **出网代理环境**：systemd 服务不继承 hook/tool 的环境变量。桥接出网走 Muse 沙盒代理，unit 里显式写 `HTTP_PROXY=http://hatch-egress-proxy:3128`（及小写/ALL_PROXY）、`NODE_USE_ENV_PROXY=1`、`NODE_EXTRA_CA_CERTS=/run/hatch/egress-tls/ca-bundle.pem`。不要把带凭据的代理 URL 写进 unit。
-7. **日志**：`StandardOutput/StandardError=append:<项目>/state/listener.log`，与 hook 拉起时同一日志文件。
+1. **换 VM 清 /etc**：2026-12-30 实测，新 VM 启动 3 秒完成，但桥接 5 分多钟后
+   才被拉起——中间 VM 是开着的，只是 unit 注册没了、没人启动桥接。空窗 =
+   VM 缺席时长 + 平台 hook 调度恢复延迟（实测 hook 同在约 5 分钟后恢复首轮），
+   与单个 hook 的轮询间隔无关。
+2. **user systemd 不可用**：guest 无 user manager/bus（`systemctl --user` 报
+   No medium found，无 `/run/user`），linger 无从谈起。cron `@reboot` 同理，
+   状态不在 home，换 VM 一样被清。**第一环只能挂在平台侧的 hook 轮询上**
+   （它不随 VM 换机消失），第二环是能被第一环重装的 systemd timer。
+3. **guest 到达的 target**：最小 `default.target`，不是 `multi-user.target`。
+   unit 的 `[Install] WantedBy=default.target`，挂错等于没自启。
 
-## 安装
+## 规范
+
+1. **canonical 副本存 persistent home**：unit 模板与 ensure 脚本放在
+   `~/workspace/autostart/`（由 `bridge-ensure/install.sh` 从仓库模板渲染），
+   `/etc` 里的副本随时可丢、由 ensure 按 cmp 漂移检测自动重装。
+2. **单一事实源**：所有恢复逻辑只写在 `ensure-bridges.sh` 一处；hook 胶水与
+   timer 都只调用它。flock 非阻塞、无 sleep、绝对路径、30 秒重启冷却、
+   `systemctl start --no-block`、systemd 不可用降级 setsid 直拉。
+3. **unit 写法**：绝对路径、前台运行；`Restart=on-failure`、`RestartSec=5`、
+   `StartLimitIntervalSec=600` + `StartLimitBurst=10` 防重启风暴；
+   `KillMode=control-group`、`TimeoutStopSec=30`。QQ 守护单例冲突退出码 3，
+   unit 必须 `RestartPreventExitStatus=3`；微信单例冲突干净退出（0）。
+4. **出网代理环境**：systemd 服务不继承 hook/tool 环境。unit 显式写
+   `HTTP_PROXY=http://hatch-egress-proxy:3128`（及小写/ALL_PROXY）、
+   `NODE_USE_ENV_PROXY=1`、`NODE_EXTRA_CA_CERTS=/run/hatch/egress-tls/ca-bundle.pem`。
+   不要把带凭据的代理 URL 写进 unit。
+5. **健康判定看成功轮询，不看心跳新鲜度**：health 带 `lastSuccessPollAt`，
+   超 240 秒无成功轮询判不健康（进程活着、心跳新鲜也可能是挂死，实测挂过
+   46 分钟）。守护侧 fetch abort ≤65 秒、watchdog 180 秒、墙钟跳变 >30 秒自退。
+6. **日志与账本**：守护日志 `state/listener.log`；ensure 动作记
+   `autostart/state/ensure-ledger.jsonl`，心跳文件证明胶水真的在跑。
+
+## 验证
 
 ```bash
-bash qq-bot-bridge/systemd/install.sh   # 幂等：拷贝 unit、daemon-reload、enable、未运行则 start
-systemctl is-enabled neko-qq-bridge.service neko-wechat-bridge.service
-systemctl is-active  neko-qq-bridge.service neko-wechat-bridge.service
+systemctl is-enabled neko-wechat-bridge.service neko-qq-bridge.service neko-bridge-ensure.timer
+systemctl is-active  neko-wechat-bridge.service neko-qq-bridge.service neko-bridge-ensure.timer
+# 删 unit 自愈（受控）：rm /etc/systemd/system/neko-bridge-ensure.timer 后
+# 等一个 hook 周期，unit 应被装回（实测约 0.9 秒）
 ```
 
-unit 示例见 `qq-bot-bridge/systemd/neko-qq-bridge.service` 与 `wechat-ilink-bridge/systemd/neko-wechat-bridge.service`，路径按自己的项目位置调整。
-
-## 与 hook 自愈共存
-
-- systemd 是第一道：开机自启 + 崩溃重启。
-- hook 轮询是第二道：判健康静默；不健康时先 `systemctl start <unit>`，失败再跑 `systemd/install.sh` 重装后 start，最后才 setsid 直拉兜底。
-- 两边同时拉起时单例锁保证只有一个守护存活；注意同时启动的竞态可能短暂双进程，健康检查以 `state/health.json` 的 pid 为准，清掉非 systemd 的重复进程。
-- 停守护维护时：先 `systemctl stop <unit>` 并暂停 hook 拉起，否则会被立刻复活。
-
-## VM replacement 后恢复（持久化兜底）
-
-unit 文件与 `install.sh` 都在 persistent home 的项目目录里。replacement 后若 `/etc/systemd/system/` 的 unit 丢失，runtime 恢复的 hook 在首次判不健康时会自动跑 `install.sh` 重装 + enable + start，守护先恢复、unit 随后补齐。**注意**：replacement 后 guest 是否自动 enable 已装 unit 需以实际 replacement 观测为准，未观测前不要宣称已证实；hook 兜底路径保证最坏情况下守护仍被拉起。
-
-## 验证步骤
-
-1. `systemctl is-enabled <unit>` → `enabled`；`is-active` → `active`。
-2. `state/health.json` 心跳时间持续推进，pid 与 `systemctl show <unit> -p MainPID` 一致。
-3. 受控重启：`systemctl restart <unit>` 后 health 在数秒内恢复（微信 listening / QQ connected），无重复 serve 进程，无消息积压。
-4. hook dry-run 判 healthy 静默，不误唤 worker。
+停守护维护时先暂停 hook 拉起，否则 5 秒内被复活——预期行为。真实换 VM 的
+调度恢复延迟不在本规范控制内，未观测前不要宣称空窗已消除。

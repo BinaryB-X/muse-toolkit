@@ -6,7 +6,11 @@
 //   node src/cli.mjs serve                   # 常驻守护：保持网关连接（防断联显示）+ 群消息落 inbox
 //   node src/cli.mjs mark-forwarded [--woken-at <iso>] <id...>
 //   node src/cli.mjs reply-to <msg_id> '<文本>'  # 被动回复（带 msg_id），失败降级主动发送，防重复回复
-import { api, getAccessToken, loadCredentials, loadGroup, saveGroup, sendGroupText, replyGroupText, sendGroupMarkdown, sendC2CText, sendC2CMarkdown, sendMedia, recallGroup, recallC2C, groupInfo, groupMembers, muteMember, removeMembers } from "./qq.mjs";
+//   node src/cli.mjs c2c-send <openid> --suggest 'a|b|c' '<文本>'  # 单聊带自动建议按钮（v2.14.0，最多3条≤20字）
+//   node src/cli.mjs c2c-md <openid> --suggest 'a|b' '<Markdown>'  # 同上；reply-to 单聊也可加 --suggest
+//   node src/cli.mjs c2c-md <openid> --buttons '不错;先不用' '<Markdown>'  # 回调按钮（v2.14.2 默认：同色 style1+同group_id点后变灰+选择注入inbox；--button-style 0 统一灰框）
+//   node src/cli.mjs c2c-md <openid> --command-buttons '不错;先不用' '<Markdown>'  # 旧指令版（点击直发文本，不变灰）
+import { api, getAccessToken, loadCredentials, loadGroup, saveGroup, sendGroupText, replyGroupText, sendGroupMarkdown, sendC2CText, sendC2CMarkdown, buildKeyboard, sendMedia, recallGroup, recallC2C, groupInfo, groupMembers, muteMember, removeMembers } from "./qq.mjs";
 import { loadInbox, markForwarded, markReplied, getMessage, updateMessage } from "./inbox.mjs";
 import { recordLatency, latencySummary } from "./latency.mjs";
 import { appendGroupContext, loadGroupContext, buildLayeredContext } from "./group-context.mjs";
@@ -25,6 +29,18 @@ import { sendMarkdownWithFallback } from "./markdown.mjs";
 import { logProactive, proactiveSummary, loadProactiveLedger, ANNOY_WORDS, inQuietHours, beijingParts, PROACTIVE_PARAMS } from "./proactive.mjs";
 
 const [cmd, ...args] = process.argv.slice(2);
+// v2.14.0 --suggest 'a|b|c'（单聊自动建议，最多3条每条≤20字，qq.mjs 内校验截断）
+function extractSuggest(list) {
+  const rest = []; let suggest, buttons, buttonMode = "callback", buttonStyle;
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] === "--suggest") suggest = String(list[++i] ?? "").split("|");
+    else if (list[i] === "--buttons" || list[i] === "--callback-buttons") { buttons = String(list[++i] ?? ""); buttonMode = "callback"; }
+    else if (list[i] === "--command-buttons") { buttons = String(list[++i] ?? ""); buttonMode = "command"; }
+    else if (list[i] === "--button-style") buttonStyle = Number(list[++i]);
+    else rest.push(list[i]);
+  }
+  return { rest, suggest, buttons, buttonMode, buttonStyle };
+}
 
 async function status() {
   const cred = loadCredentials();
@@ -97,7 +113,8 @@ async function send() {
 }
 
 async function replyTo() {
-  const [msgId, ...rest] = args;
+  const { rest: noSuggest, suggest } = extractSuggest(args);
+  const [msgId, ...rest] = noSuggest;
   const content = rest.join(" ");
   const rec = getMessage(msgId);
   if (!rec) throw new Error("inbox 无此 msg_id");
@@ -134,19 +151,22 @@ async function replyTo() {
   for (let i = 0; i < segs.length; i++) {
     if (i > 0) await new Promise((r) => setTimeout(r, segmentIntervalMs(segs[i - 1])));
     await throttle();
+    const segSuggest = rec.scene === "c2c" && i === segs.length - 1 ? suggest : undefined;
     if (passiveRemaining(msgId, scene) <= 0) {
       mode = "active_fallback";
-      result = rec.scene === "c2c" ? await sendC2CText(rec.user_openid, segs[i]) : await sendGroupText(rec.group_openid, segs[i]);
+      result = rec.scene === "c2c" ? await sendC2CText(rec.user_openid, segs[i], undefined, undefined, segSuggest) : await sendGroupText(rec.group_openid, segs[i]);
       recordProactive(1);
       continue;
     }
     try {
-      result = rec.scene === "c2c" ? await withRetry(() => sendC2CText(rec.user_openid, segs[i], msgId, nextMsgSeq(msgId)))
-        : await withRetry(() => replyGroupText(rec.group_openid, segs[i], msgId, nextMsgSeq(msgId)));
+      // v2.14.2 按钮选择记录 id 是合成的 interaction-*，被动回复须用外层 event_id 而非 msg_id
+      const evId = rec.kind === "button_choice" ? rec.eventId : null;
+      result = rec.scene === "c2c" ? await withRetry(() => sendC2CText(rec.user_openid, segs[i], evId ? undefined : msgId, evId ? undefined : nextMsgSeq(msgId), segSuggest, evId))
+        : await withRetry(() => replyGroupText(rec.group_openid, segs[i], evId ? undefined : msgId, evId ? undefined : nextMsgSeq(msgId), evId));
       recordPassive(msgId);
     } catch (e) {
       mode = "active_fallback";
-      result = rec.scene === "c2c" ? await sendC2CText(rec.user_openid, segs[i]) : await sendGroupText(rec.group_openid, segs[i]);
+      result = rec.scene === "c2c" ? await sendC2CText(rec.user_openid, segs[i], undefined, undefined, segSuggest) : await sendGroupText(rec.group_openid, segs[i]);
       recordProactive(1);
     }
   }
@@ -173,10 +193,17 @@ async function dispatch2(){
   else if(cmd==="send-image"){ out(await sendMedia("group",g,1,args[0],args.slice(1).join(" "))); selfCtx(args.slice(1).join(" ")||"[图片]",["[图片]"]); }
   else if(cmd==="send-media") out(await sendMedia("group",g,FT[args[0]],args[1],args.slice(2).join(" ")));
   else if(cmd==="recall"){ await recallGroup(g,args[0]); console.log(JSON.stringify({recalled:true})); }
-  else if(cmd==="c2c-send") out(await sendC2CText(args[0],cleanOutbound(args.slice(1).join(" "))));
-  else if(cmd==="c2c-md"){ const t=cleanOutbound(args.slice(1).join(" "));
-    const r=await sendMarkdownWithFallback(t,{markdown:x=>sendC2CMarkdown(args[0],x),plain:x=>sendC2CText(args[0],x)});
-    console.log(JSON.stringify({sent:true,id:r.id??null,mode:r.mode,segments:r.segments})); }
+  else if(cmd==="c2c-send"){ const {rest,suggest}=extractSuggest(args);
+    out(await sendC2CText(rest[0],cleanOutbound(rest.slice(1).join(" ")),undefined,undefined,suggest)); }
+  else if(cmd==="c2c-md"){ const {rest,suggest,buttons,buttonMode,buttonStyle}=extractSuggest(args); const t=cleanOutbound(rest.slice(1).join(" "));
+    const keyboard=buildKeyboard(buttons,{mode:buttonMode,style:buttonStyle});
+    if (keyboard) { // 带按钮不降级纯文本：接口拒绝（如自定义按钮未开通）要如实暴露错误码，不静默丢按钮
+      const r=await sendC2CMarkdown(rest[0],t,undefined,keyboard,undefined,suggest);
+      console.log(JSON.stringify({sent:true,id:r.id??null,timestamp:r.timestamp??null,mode:`markdown_keyboard_${buttonMode}`}));
+    } else {
+      const r=await sendMarkdownWithFallback(t,{markdown:x=>sendC2CMarkdown(rest[0],x,undefined,undefined,undefined,suggest),plain:x=>sendC2CText(rest[0],x,undefined,undefined,suggest)});
+      console.log(JSON.stringify({sent:true,id:r.id??null,mode:r.mode,segments:r.segments}));
+    } }
   else if(cmd==="c2c-image") out(await sendMedia("c2c",args[0],1,args[1],args.slice(2).join(" ")));
   else if(cmd==="c2c-recall"){ await recallC2C(args[0],args[1]); console.log(JSON.stringify({recalled:true})); }
   else if(cmd==="group-info") console.log(JSON.stringify(await groupInfo(g),null,2));

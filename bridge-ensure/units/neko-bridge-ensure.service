@@ -1,0 +1,6 @@
+[Unit]
+Description=Neko bridge ensure (reinstall units from home if missing, start if inactive)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash __AUTOSTART_DIR__/ensure-bridges.sh

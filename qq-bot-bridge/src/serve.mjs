@@ -12,13 +12,14 @@ import { appendGroupContext } from "./group-context.mjs";
 import { parseCommand, helpText } from "./commands.mjs";
 import { replyGroupText, sendC2CText, sendC2CTyping } from "./qq.mjs";
 import { recordPassive, cleanOutbound, nextMsgSeq, passiveRemaining } from "./pipeline.mjs";
-import { ackText, progressText, timeoutText, classifyComplexity } from "./ack.mjs";
+import { ackText, buttonAckText, progressText, timeoutText, classifyComplexity } from "./ack.mjs";
 import { parseQuote, resolveQuoteLocal, describeInbound } from "./quote.mjs";
 import { parseFaceTags } from "./face.mjs";
 import { parseMergedForward, mergedSummary, storeMergedForward } from "./merged.mjs";
 import { fetchMessageMedia } from "./media.mjs";
 import { evaluateProactive, loadProactiveLedger, logProactive, ANNOY_WORDS, beijingParts } from "./proactive.mjs";
 import { loadGroupContext } from "./group-context.mjs";
+import { interactionToInbox, claimButtonGroup, shouldButtonAck } from "./interaction.mjs";
 
 // 会话恢复（学 AstrBot/botpy Resume 设计）：持久化 session_id+seq，断线优先 op6 恢复，失败再 Identify
 const SESSION_FILE = join(STATE, "session.json");
@@ -32,7 +33,7 @@ const FOLLOWUP_MS = 120_000;
 
 const LOCK = join(STATE, "serve.lock");
 const HEALTH = join(STATE, "health.json");
-const VERSION = "2.13.1";
+const VERSION = "2.14.3";
 // fastpath 直回默认关闭（Master 2026-12-18 定：外部消息必须唤起 Muse worker 用完整记忆+工具，闲聊只是附带）；
 // 仅 QQ_FASTPATH=1 或 state/config.json {"fastpath":true} 时开启。代码保留。
 const FASTPATH_ENABLED = process.env.QQ_FASTPATH === "1" || (()=>{try{return JSON.parse(readFileSync(join(STATE,"config.json"),"utf8")).fastpath===true}catch{return false}})();
@@ -56,7 +57,9 @@ const state = {
   lastEventType: null,
   reconnects: 0,
   lastError: null,
+  lastThawAt: null, // #014 wall-jump thaw marker
 };
+let thawPing = null; // set per-connection: immediate ws.ping after host thaw
 let stopping = false;
 let currentWs = null;
 
@@ -80,6 +83,7 @@ function writeHealth() {
       ackEnabled: ACK_ENABLED,
       proactiveEnabled: PROACTIVE_ENABLED,
       lastError: state.lastError,
+      lastThawAt: state.lastThawAt,
       updatedAt: new Date().toISOString(),
     }, null, 2));
   } catch (e) { log(`health 写入失败: ${e.message}`); }
@@ -134,15 +138,18 @@ function scheduleAckWatch(msgId, uid, receivedEpoch) {
     if (!rec || rec.repliedAt) return;
     if (kind === "progress" && rec.progressAt) return;
     if (kind === "timeout" && rec.timeoutNoticeAt) return;
-    if (passiveRemaining(msgId, "c2c") < 2) { log(`C2C ${kind} 提示跳过（被动配额需留给正式回复）`); return; }
+    const isButton = rec.kind === "button_choice";
+    if (!isButton && passiveRemaining(msgId, "c2c") < 2) { log(`C2C ${kind} 提示跳过（被动配额需留给正式回复）`); return; }
     rec = getMessage(msgId); // double-check：配额检查后临发前再读一次
     if (!rec || rec.repliedAt || inFlightActive(rec)) { log(`C2C ${kind} 提示放弃（正式回复已交付或发送中）`); return; }
     try {
-      const seqN = nextMsgSeq(msgId);
-      await sendC2CText(uid, text, msgId, seqN);
-      recordPassive(msgId);
+      // v2.14.3 按钮记录 id 是合成 interaction-*，进度/超时提示走主动发送，
+      // 不占 event_id 被动配额、不分配 msg_seq，正式回复 event_id 通道不受影响。
+      const seqN = isButton ? null : nextMsgSeq(msgId);
+      if (isButton) await sendC2CText(uid, text);
+      else { await sendC2CText(uid, text, msgId, seqN); recordPassive(msgId); }
       updateMessage(msgId, kind === "progress" ? { progressAt: new Date().toISOString() } : { timeoutNoticeAt: new Date().toISOString() });
-      log(`C2C ${kind} 提示已发送 seq=${seqN}`);
+      log(`C2C ${kind} 提示已发送${seqN ? ` seq=${seqN}` : "（按钮主动发送）"}`);
     } catch (e) { log(`C2C ${kind} 提示失败: ${e.message}`); }
   };
   const timers = [];
@@ -206,12 +213,13 @@ async function connectOnce() {
         // 传输层 ping 保活（学 Hermes TRANSPORT_HEARTBEAT 20s）：代理/NAT 空闲
         // 超时先于应用心跳发现死连接；pong 超时由 ACK 看门狗兜底重连
         lastPongAt = Date.now();
+        thawPing = () => { lastPongAt = Date.now(); try { ws.ping(); } catch {} };
         const pingTimer = setInterval(() => {
           // 大师 #006：pong 超时检测，连续2周期(40s)无 pong 主动 terminate 快速重连
           if (Date.now() - lastPongAt > 40_000) { log("pong 超时40s，主动断开重连"); clearInterval(pingTimer); finish(); return; }
           try { ws.ping(); } catch {}
         }, 20_000);
-        ws.once("close", () => clearInterval(pingTimer));
+        ws.once("close", () => { clearInterval(pingTimer); thawPing = null; });
         const sess = loadSession();
         if (sess?.sessionId && sess.seq != null) {
           log("尝试会话恢复 Resume (op 6)");
@@ -413,9 +421,40 @@ async function connectOnce() {
               author: "系统", role: "system",
               text: msg.t === "GROUP_MEMBER_ADD" ? "[有新成员加入群聊]" : "[有成员退出群聊]" });
           }
-          // 官方：INTERACTION_CREATE type=11/12 必须 PUT 回应，否则客户端一直 loading
+          // 官方：INTERACTION_CREATE type=11/12 必须 3 秒内 PUT 回应，否则客户端一直 loading；
+          // 先 ACK 再处理业务。type=11 回调按钮（v2.14.2）：同 group_id 客户端自动变灰其余按钮，
+          // 选择注入 inbox 走正常 worker 链路；同组只处理第一次（重复点击/重放幂等拦截）。
           if (msg.t === "INTERACTION_CREATE" && [11,12].includes(msg.d?.type) && msg.d?.id) {
             interactionAck(msg.d.id, 0).then(()=>log("互动事件已 ACK")).catch(e=>log(`互动 ACK 失败: ${e.message}`));
+            if (msg.d.type === 11) {
+              const uid0 = msg.d.scene === "group" ? msg.d.group_member_openid : msg.d.user_openid;
+              const prof0 = uid0 ? touchProfile(uid0, null, msg.d.scene === "group" ? "group" : "c2c") : null;
+              const rec0 = interactionToInbox(msg, prof0);
+              if (!rec0) log("按钮回调无法解析（scene/data 不符），仅 ACK 不注入");
+              else if (!claimButtonGroup(rec0.buttonChoice.groupId, rec0.buttonChoice.choice, rec0.buttonChoice.interactionId))
+                log(`按钮同组重复点击已忽略（组 ${rec0.buttonChoice.groupId}，选择「${rec0.text}」）`);
+              else {
+                const added0 = appendMessage(rec0);
+                log(added0 ? `按钮选择已落 inbox（${rec0.scene}「${rec0.text}」）` : "按钮选择重复 interaction id 已忽略");
+                // v2.14.3 前置 ACK（Master 反馈：点了没前置文本，与普通 C2C 不一致）：
+                // 守护层立即发零 token 脚本 ACK。走主动发送（不带 msg_id/event_id），
+                // 不占 event_id 被动配额、不分配 msg_seq，worker 正式回复仍走 event_id；
+                // 同组重复点击已被 claimButtonGroup 拦截、added0/ackAt 双兜底，不重复 ACK。
+                if (shouldButtonAck(rec0, ACK_ENABLED, added0)) {
+                  const uid1 = rec0.user_openid;
+                  lastAckByUser.set(uid1, Date.now());
+                  sendC2CTyping(uid1, 30).catch(e=>log(`按钮 ACK typing 失败: ${e.message}`));
+                  const t0 = Date.now();
+                  sendC2CText(uid1, buttonAckText(rec0.text))
+                    .then(() => {
+                      updateMessage(rec0.id, { ackAt: new Date().toISOString(), ackCategory: "button", ackFlavor: "choice" });
+                      log(`按钮 ACK 已发送（主动发送「${rec0.text}」）${Date.now()-t0}ms`);
+                    })
+                    .catch(e => { updateMessage(rec0.id, { ackFailedAt: new Date().toISOString() }); log(`按钮 ACK 失败（不阻塞 worker）: ${e.message}`); });
+                  scheduleAckWatch(rec0.id, uid1, Date.now());
+                }
+              }
+            }
           }
         }
         writeHealth();
@@ -471,6 +510,21 @@ export async function serve() {
   const proactiveTimer = setInterval(proactiveTick, 60_000);
   setTimeout(proactiveTick, 90_000); // 启动后先等连接稳定，且避开情报推送撞车窗口由闸门保证
   const healthTimer = setInterval(writeHealth, 15_000);
+  // #014/#013 tail: wall-clock jump >30s between 2s ticks means the host
+  // was frozen/thawed; sockets may be half-open. Ping immediately instead
+  // of waiting for the 20s ping timer / 40s pong timeout to notice.
+  let lastTickWallMs = Date.now();
+  const thawTimer = setInterval(() => {
+    const now = Date.now();
+    if (!stopping && now - lastTickWallMs > 30_000) {
+      log(`WALL_JUMP thaw delta=${now - lastTickWallMs}ms, immediate ws.ping`);
+      state.lastThawAt = new Date().toISOString();
+      writeHealth();
+      if (thawPing) thawPing();
+    }
+    lastTickWallMs = now;
+  }, 2_000);
+  thawTimer.unref?.();
   // token 缓存保鲜：每 10 分钟检查，临近过期自动重换（供 send/cron 使用）
   const tokenTimer = setInterval(() => { getAccessToken().catch((e) => log(`token 刷新失败: ${e.message}`)); }, 600_000);
 

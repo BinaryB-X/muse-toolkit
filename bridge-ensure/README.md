@@ -71,6 +71,31 @@ systemctl is-active  neko-wechat-bridge.service neko-qq-bridge.service neko-brid
 （127.0.0.1:18766 healthz）只在 `local-gateway/gateway.py` 存在时启用，
 `BRIDGE_ENSURE_GATEWAY=0` 可关。
 
+## 只跑一个桥接（QQ-only / 微信-only）
+
+`BRIDGE_ENSURE_BRIDGES` 选择 ensure 负责拉起的桥接：默认 `wechat,qq`（两个都管），
+`qq` 为 QQ-only、`wechat` 为微信-only、`none` 只保 timer。未选中的桥接是
+「只搭建不启动」：unit 模板照常渲染、装进 `/etc`，但不 enable、不 start，
+setsid 兜底也不会把它拉起来；以后想启用改回选择即可，不用重装。
+
+```bash
+BRIDGE_ENSURE_BRIDGES=qq bash bridge-ensure/install.sh   # QQ-only 部署
+```
+
+install.sh 会把选择写进 `~/workspace/autostart/bridges.conf`（home 里，换 VM 不丢），
+ensure 每次运行按「环境变量 > bridges.conf > 默认双桥」读取，所以 hook 胶水和
+timer 都不用改。临时覆盖：`BRIDGE_ENSURE_BRIDGES=wechat,qq bash ~/workspace/autostart/ensure-bridges.sh`。
+
+还有一个锁的坑（2026-12-30 实测踩到）：ensure 用 flock 防重入，setsid 拉起的
+守护（桥接兜底/网关）若继承了锁 fd，会把锁占一辈子，之后每次 ensure 都在锁上
+静默退出、自愈全死但表面无异常。脚本里所有 setsid 启动都带 `9>&-` 关锁 fd，
+改脚本时别丢。
+
+另外注意 `systemctl mask` 的语义：mask 是明确的「永不启动」，ensure 现在尊重它——
+被 mask 的 unit 不重装模板覆盖 `/dev/null` 软链、不 enable、不 start，尤其不会在
+`systemctl start` 失败后走 setsid 兜底把桥接偷偷拉起来（旧版的坑）。维护停桥接
+请用 mask 或改 `BRIDGE_ENSURE_BRIDGES`，单纯 `stop` 会被 ensure 按设计复活。
+
 ## 验证（别只看「装上了」）
 
 1. 删 unit 自愈：`rm /etc/systemd/system/neko-bridge-ensure.timer` 后等一个

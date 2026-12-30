@@ -11,6 +11,11 @@
 #   Bridges are expected at $BRIDGE_PROJECTS_DIR/{wechat-ilink-bridge,qq-bot-bridge}
 #
 # Usage: bash install.sh [--no-start]
+# BRIDGE_ENSURE_BRIDGES=qq installs a QQ-only deployment: the wechat
+# unit template is still rendered/installed ("built, not started") but
+# not enabled or started, and the choice is persisted to
+# $BASE/bridges.conf so ensure-bridges.sh keeps honouring it after a
+# VM replacement. Default (unset) is wechat,qq. =wechat / =none work too.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE="${BRIDGE_ENSURE_BASE:-$HOME/workspace/autostart}"
@@ -32,17 +37,34 @@ echo "rendered units -> $BASE/units"
 # glue + ensure timer reinstall from $BASE/units on their next tick).
 for u in neko-wechat-bridge.service neko-qq-bridge.service \
          neko-bridge-ensure.service neko-bridge-ensure.timer; do
+  # A masked unit (/etc symlink -> /dev/null) is explicit "never start":
+  # do not copy over the mask.
+  if [[ -L "/etc/systemd/system/$u" && "$(readlink "/etc/systemd/system/$u")" == "/dev/null" ]]; then
+    echo "masked, left alone: $u"; continue
+  fi
   cmp -s "$BASE/units/$u" "/etc/systemd/system/$u" 2>/dev/null \
     || cp "$BASE/units/$u" "/etc/systemd/system/$u"
 done
+# Bridge selection (see header): persist non-default choice for ensure.
+BRIDGES="${BRIDGE_ENSURE_BRIDGES:-wechat,qq}"
+BRIDGES="$(printf '%s' "$BRIDGES" | tr 'A-Z' 'a-z' | tr -d ' \t')"
+[[ "$BRIDGES" == "all" ]] && BRIDGES="wechat,qq"
+if [[ -n "${BRIDGE_ENSURE_BRIDGES:-}" ]]; then
+  printf '%s\n' "$BRIDGES" > "$BASE/bridges.conf"
+fi
+selected() { case ",$BRIDGES," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+enable_list=(neko-bridge-ensure.timer)
+selected wechat && enable_list+=(neko-wechat-bridge.service)
+selected qq && enable_list+=(neko-qq-bridge.service)
 systemctl daemon-reload
-systemctl enable neko-wechat-bridge.service neko-qq-bridge.service \
-  neko-bridge-ensure.timer >/dev/null
+systemctl enable "${enable_list[@]}" >/dev/null
+selected wechat || systemctl disable neko-wechat-bridge.service >/dev/null 2>&1 || true
+selected qq || systemctl disable neko-qq-bridge.service >/dev/null 2>&1 || true
 if [[ "${1:-}" != "--no-start" ]]; then
-  systemctl start --no-block neko-wechat-bridge.service \
-    neko-qq-bridge.service neko-bridge-ensure.timer || true
+  systemctl start --no-block "${enable_list[@]}" || true
 fi
 echo "enabled: $(systemctl is-enabled neko-wechat-bridge.service neko-qq-bridge.service neko-bridge-ensure.timer 2>/dev/null | tr '\n' ' ')"
 echo "active:  $(systemctl is-active neko-wechat-bridge.service neko-qq-bridge.service neko-bridge-ensure.timer 2>/dev/null | tr '\n' ' ')"
-echo "next: create the two 5s hooks from bridge-ensure/hooks/*.example.json"
+echo "bridges selected: $BRIDGES (unselected units installed but not enabled/started)"
+echo "next: create the 5s hook(s) for the selected bridge(s) from bridge-ensure/hooks/*.example.json"
 echo "      (first ring: hook glue runs ensure-bridges.sh before anything else)"
